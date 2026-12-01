@@ -5908,6 +5908,72 @@ TEST_CASE("CodegenNopPaddingDeterministicOff")
     CHECK(compile() == compile());
 }
 
+// CodeGen_OnlyRootFunction compiles the function at the index alone: a function defined inside it keeps running as
+// bytecode, a second compile of the same function finds nothing to do, and both still return what they computed.
+TEST_CASE("CodegenOnlyRootFunction")
+{
+    if (!codegen || !luau_codegen_supported())
+        return;
+
+    const char* source = R"(
+        local function outer(n)
+            local function inner(x)
+                return x * 2
+            end
+            local s = 0
+            for i = 1, n do
+                s += inner(i)
+            end
+            return s
+        end
+        return outer
+    )";
+
+    StateRef globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+    luau_codegen_create(L);
+
+    size_t bytecodeSize = 0;
+    char* bytecode = luau_compile(source, strlen(source), nullptr, &bytecodeSize);
+    int result = luau_load(L, "=onlyroot", bytecode, bytecodeSize, 0);
+    free(bytecode);
+    REQUIRE(result == 0);
+    REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
+    REQUIRE(lua_isLfunction(L, -1));
+
+    Luau::CodeGen::CompilationOptions options{};
+    options.flags = Luau::CodeGen::CodeGen_OnlyRootFunction;
+    Luau::CodeGen::CompilationStats stats = {};
+    Luau::CodeGen::CompilationResult compiled = Luau::CodeGen::compile(L, -1, options, &stats);
+    CHECK(compiled.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+    CHECK(stats.functionsTotal == 1);
+    CHECK(stats.functionsCompiled == 1);
+    CHECK(stats.functionsBound == 1);
+
+    Luau::CodeGen::CompilationResult again = Luau::CodeGen::compile(L, -1, options);
+    CHECK(again.result == Luau::CodeGen::CodeGenCompilationResult::NothingToCompile);
+
+    lua_pushvalue(L, -1);
+    lua_pushnumber(L, 10);
+    REQUIRE(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    CHECK(lua_tonumber(L, -1) == 110);
+    lua_pop(L, 1);
+
+    // Compiled without the flag, the same function brings along the one defined inside it, which the compile
+    // with the flag left without native code.
+    Luau::CodeGen::CompilationStats rest = {};
+    Luau::CodeGen::CompilationResult nested = Luau::CodeGen::compile(L, -1, Luau::CodeGen::CompilationOptions{}, &rest);
+    CHECK(nested.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+    CHECK(rest.functionsTotal == 1);
+    CHECK(rest.functionsCompiled == 1);
+
+    lua_pushvalue(L, -1);
+    lua_pushnumber(L, 10);
+    REQUIRE(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    CHECK(lua_tonumber(L, -1) == 110);
+    lua_pop(L, 1);
+}
+
 // With LuauCodegenNopPadding enabled, the native code size must be >= the size
 // produced without it (NOP sleds only ever add bytes, never remove them).
 TEST_CASE("CodegenRandomizeCodeSizeNonDecreasing")
