@@ -17,6 +17,9 @@ enum CodeGenFlags
     CodeGen_OnlyNativeModules = 1 << 0,
     // Run native codegen for functions that the compiler considers not profitable
     CodeGen_ColdFunctions = 1 << 1,
+    // Run native codegen for the function at the given stack index alone, leaving the functions defined inside it
+    // as they are; the function is compiled even when the compiler considers it not profitable
+    CodeGen_OnlyRootFunction = 1 << 2,
 };
 
 enum class CodeGenCounter : unsigned

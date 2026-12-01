@@ -49,6 +49,13 @@ inline void gatherFunctionsHelper(
     if (results[proto->bytecodeid])
         return;
 
+    // the function asked for alone is gathered whatever its flags, and nothing defined inside it is
+    if (root && (flags & CodeGen_OnlyRootFunction) != 0)
+    {
+        results[proto->bytecodeid] = proto;
+        return;
+    }
+
     // if native module, compile cold functions if requested
     // if not native module, compile function if it has native attribute and is not root
     bool shouldGather = hasNativeFunctions ? (!root && (proto->flags & LPF_NATIVE_FUNCTION) != 0)
