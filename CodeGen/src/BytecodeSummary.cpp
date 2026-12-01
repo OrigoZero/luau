@@ -1,9 +1,8 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/BytecodeSummary.h"
 
+#include "Luau/IrPipeline.h"
 #include "Luau/IrUtils.h"
-
-#include "CodeGenLower.h"
 
 #include "lua.h"
 #include "lapi.h"

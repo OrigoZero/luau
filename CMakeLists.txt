@@ -60,6 +60,9 @@ else()
     add_library(isocline STATIC)
 endif()
 
+# The target-independent part of Luau.CodeGen (see Sources.cmake)
+add_library(Luau.CodeGen.Ir STATIC)
+
 if(LUAU_BUILD_CLI)
     add_executable(Luau.Repl.CLI)
     add_executable(Luau.Analyze.CLI)
@@ -132,6 +135,11 @@ target_include_directories(Luau.CodeGen PUBLIC CodeGen/include)
 target_link_libraries(Luau.CodeGen PRIVATE Luau.VM Luau.VM.Internals) # Code generation needs VM internals
 target_link_libraries(Luau.CodeGen PUBLIC Luau.Common)
 
+target_compile_features(Luau.CodeGen.Ir PRIVATE cxx_std_17)
+target_include_directories(Luau.CodeGen.Ir PUBLIC CodeGen/include)
+target_link_libraries(Luau.CodeGen.Ir PRIVATE Luau.VM Luau.VM.Internals) # IR construction needs VM internals
+target_link_libraries(Luau.CodeGen.Ir PUBLIC Luau.Common)
+
 target_compile_features(Luau.VM PRIVATE cxx_std_11)
 target_include_directories(Luau.VM PUBLIC VM/include)
 target_link_libraries(Luau.VM PUBLIC Luau.Common)
@@ -192,6 +200,7 @@ target_compile_options(Luau.Ast PRIVATE ${LUAU_OPTIONS})
 target_compile_options(Luau.Analysis PRIVATE ${LUAU_OPTIONS})
 target_compile_options(Luau.CLI.lib PRIVATE ${LUAU_OPTIONS})
 target_compile_options(Luau.CodeGen PRIVATE ${LUAU_OPTIONS})
+target_compile_options(Luau.CodeGen.Ir PRIVATE ${LUAU_OPTIONS})
 target_compile_options(Luau.VM PRIVATE ${LUAU_OPTIONS})
 target_compile_options(isocline PRIVATE ${LUAU_OPTIONS} ${ISOCLINE_OPTIONS})
 
@@ -370,7 +379,7 @@ if(LUAU_BUILD_WEB)
 endif()
 
 # validate dependencies for internal libraries
-foreach(LIB Luau.Ast Luau.Compiler Luau.Config Luau.Analysis Luau.CodeGen Luau.VM)
+foreach(LIB Luau.Ast Luau.Compiler Luau.Config Luau.Analysis Luau.CodeGen Luau.CodeGen.Ir Luau.VM)
     if(TARGET ${LIB})
         get_target_property(DEPENDS ${LIB} LINK_LIBRARIES)
         if(LIB MATCHES "CodeGen|VM" AND DEPENDS MATCHES "Ast|Analysis|Config|Compiler")
