@@ -9,7 +9,7 @@
 
 #include <math.h>
 
-LUAU_FASTFLAG(LuauCodegenInteger3)
+LUAU_FASTFLAGVARIABLE(LuauCodegenInteger3)
 LUAU_FASTFLAGVARIABLE(LuauCodegenBufferInteger)
 
 // TODO: when nresults is less than our actual result count, we can skip computing/writing unused results

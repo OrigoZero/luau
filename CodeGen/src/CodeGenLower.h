@@ -6,6 +6,7 @@
 #include "Luau/CodeGen.h"
 #include "Luau/IrBuilder.h"
 #include "Luau/IrDump.h"
+#include "Luau/IrPipeline.h"
 #include "Luau/IrUtils.h"
 #include "Luau/LogBuilder.h"
 #include "Luau/LoweringStats.h"
@@ -24,67 +25,12 @@
 #include <algorithm>
 #include <vector>
 
-LUAU_FASTFLAG(DebugCodegenOptSize)
 LUAU_FASTINT(CodegenHeuristicsInstructionLimit)
-LUAU_FASTINT(CodegenHeuristicsBlockLimit)
-LUAU_FASTINT(CodegenHeuristicsBlockInstructionLimit)
 
 namespace Luau
 {
 namespace CodeGen
 {
-
-inline void gatherFunctionsHelper(
-    std::vector<Proto*>& results,
-    Proto* proto,
-    const unsigned int flags,
-    const bool hasNativeFunctions,
-    const bool root
-)
-{
-    if (results.size() <= size_t(proto->bytecodeid))
-        results.resize(proto->bytecodeid + 1);
-
-    // Skip protos that we've already compiled in this run: this happens because at -O2, inlined functions get their protos reused
-    if (results[proto->bytecodeid])
-        return;
-
-    // the function asked for alone is gathered whatever its flags, and nothing defined inside it is
-    if (root && (flags & CodeGen_OnlyRootFunction) != 0)
-    {
-        results[proto->bytecodeid] = proto;
-        return;
-    }
-
-    // if native module, compile cold functions if requested
-    // if not native module, compile function if it has native attribute and is not root
-    bool shouldGather = hasNativeFunctions ? (!root && (proto->flags & LPF_NATIVE_FUNCTION) != 0)
-                                           : ((proto->flags & LPF_NATIVE_COLD) == 0 || (flags & CodeGen_ColdFunctions) != 0);
-
-    if (shouldGather)
-        results[proto->bytecodeid] = proto;
-
-    // Recursively traverse child protos even if we aren't compiling this one
-    for (int i = 0; i < proto->sizep; i++)
-        gatherFunctionsHelper(results, proto->p[i], flags, hasNativeFunctions, false);
-}
-
-inline void gatherFunctions(std::vector<Proto*>& results, Proto* root, const unsigned int flags, const bool hasNativeFunctions = false)
-{
-    gatherFunctionsHelper(results, root, flags, hasNativeFunctions, true);
-}
-
-inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrCmd cmd)
-{
-    return unsigned(std::count_if(
-        instructions.begin(),
-        instructions.end(),
-        [&cmd](const IrInst& inst)
-        {
-            return inst.cmd == cmd;
-        }
-    ));
-}
 
 template<typename AssemblyBuilder, typename IrLowering>
 inline bool lowerImpl(
@@ -362,87 +308,13 @@ inline bool lowerFunction(
     CodeGenCompilationResult& codeGenCompilationResult
 )
 {
-    ir.function.stats = stats;
-    ir.function.recordCounters = options.compilationOptions.recordCounters;
-
     if (options.compilationOptions.nopPadding && proto != nullptr)
         ir.function.jitRngState = jitRngSeed(uintptr_t(proto));
 
-    killUnusedBlocks(ir.function);
+    std::vector<uint32_t> sortedBlocks;
 
-    unsigned preOptBlockCount = 0;
-    unsigned maxBlockInstructions = 0;
-
-    for (const IrBlock& block : ir.function.blocks)
-    {
-        preOptBlockCount += (block.kind != IrBlockKind::Dead);
-        unsigned blockInstructions = block.finish - block.start;
-        maxBlockInstructions = std::max(maxBlockInstructions, blockInstructions);
-    }
-
-    // we update stats before checking the heuristic so that even if we bail out
-    // our stats include information about the limit that was exceeded.
-    if (stats)
-    {
-        stats->blocksPreOpt += preOptBlockCount;
-        stats->maxBlockInstructions = maxBlockInstructions;
-    }
-
-    if (preOptBlockCount >= unsigned(FInt::CodegenHeuristicsBlockLimit.value))
-    {
-        codeGenCompilationResult = CodeGenCompilationResult::CodeGenOverflowBlockLimit;
+    if (!optimizeIr(ir, options.compilationOptions, stats, codeGenCompilationResult, sortedBlocks))
         return false;
-    }
-
-    if (maxBlockInstructions >= unsigned(FInt::CodegenHeuristicsBlockInstructionLimit.value))
-    {
-        codeGenCompilationResult = CodeGenCompilationResult::CodeGenOverflowBlockInstructionLimit;
-        return false;
-    }
-
-    computeCfgInfo(ir.function);
-
-    constPropInBlockChains(ir);
-
-    if (!FFlag::DebugCodegenOptSize)
-    {
-        double startTime = 0.0;
-        unsigned constPropInstructionCount = 0;
-
-        if (stats)
-        {
-            constPropInstructionCount = getInstructionCount(ir.function.instructions, IrCmd::SUBSTITUTE);
-            startTime = lua_clock();
-        }
-
-        createLinearBlocks(ir);
-
-        if (stats)
-        {
-            stats->blockLinearizationStats.timeSeconds += lua_clock() - startTime;
-            constPropInstructionCount = getInstructionCount(ir.function.instructions, IrCmd::SUBSTITUTE) - constPropInstructionCount;
-            stats->blockLinearizationStats.constPropInstructionCount += constPropInstructionCount;
-        }
-    }
-
-    markDeadStoresInBlockChains(ir);
-
-    // Recompute the CFG predecessors/successors to match block uses after optimizations
-    computeCfgBlockEdges(ir.function);
-
-    std::vector<uint32_t> sortedBlocks = getSortedBlockOrder(ir.function);
-
-    // In order to allocate registers during lowering, we need to know where instruction results are last used
-    updateLastUseLocations(ir.function, sortedBlocks);
-
-    if (stats)
-    {
-        for (const IrBlock& block : ir.function.blocks)
-        {
-            if (block.kind != IrBlockKind::Dead)
-                ++stats->blocksPostOpt;
-        }
-    }
 
     bool result = lowerIr(logger, build, ir, sortedBlocks, helpers, proto, options, stats);
 

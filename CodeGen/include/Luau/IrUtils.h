@@ -247,8 +247,6 @@ bool compare(int64_t a, int64_t b, IrCondition cond);
 // But it can also be successful on conditional control-flow, replacing it with an unconditional IrCmd::JUMP
 void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint32_t index);
 
-uint32_t getNativeContextOffset(int bfid);
-
 // Cleans up blocks that were created with no users
 void killUnusedBlocks(IrFunction& function);
 

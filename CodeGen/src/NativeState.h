@@ -123,5 +123,8 @@ using GateFn = int (*)(lua_State*, Proto*, uintptr_t, NativeContext*);
 
 void initFunctions(NativeContext& context);
 
+// Offset of the libm function used to implement the builtin 'bfid' in the native context
+uint32_t getNativeContextOffset(int bfid);
+
 } // namespace CodeGen
 } // namespace Luau

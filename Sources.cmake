@@ -128,6 +128,7 @@ target_sources(Luau.CodeGen PRIVATE
     CodeGen/include/Luau/IrCallWrapperX64.h
     CodeGen/include/Luau/IrDump.h
     CodeGen/include/Luau/IrData.h
+    CodeGen/include/Luau/IrPipeline.h
     CodeGen/include/Luau/IrRegAllocX64.h
     CodeGen/include/Luau/IrUtils.h
     CodeGen/include/Luau/IrVisitUseDef.h
@@ -169,6 +170,7 @@ target_sources(Luau.CodeGen PRIVATE
     CodeGen/src/IrDump.cpp
     CodeGen/src/IrLoweringA64.cpp
     CodeGen/src/IrLoweringX64.cpp
+    CodeGen/src/IrPipeline.cpp
     CodeGen/src/IrRegAllocA64.cpp
     CodeGen/src/IrRegAllocX64.cpp
     CodeGen/src/IrTranslateBuiltins.cpp
@@ -378,6 +380,47 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/src/Unifier.cpp
     Analysis/src/Unifier2.cpp
     Analysis/src/UserDefinedTypeFunction.cpp
+)
+
+# Luau.CodeGen.Ir Sources
+# The part of Luau.CodeGen that involves no instruction set: bytecode analysis, IR construction, translation and optimization, and IR text output.
+# It is a subset of the sources of Luau.CodeGen, and builds on its own for targets that have no assembler and no executable memory.
+target_sources(Luau.CodeGen.Ir PRIVATE
+    CodeGen/include/Luau/BytecodeAnalysis.h
+    CodeGen/include/Luau/BytecodeSummary.h
+    CodeGen/include/Luau/CodeGen.h
+    CodeGen/include/Luau/CodeGenCommon.h
+    CodeGen/include/Luau/CodeGenOptions.h
+    CodeGen/include/Luau/IrAnalysis.h
+    CodeGen/include/Luau/IrBuilder.h
+    CodeGen/include/Luau/IrData.h
+    CodeGen/include/Luau/IrDump.h
+    CodeGen/include/Luau/IrPipeline.h
+    CodeGen/include/Luau/IrUtils.h
+    CodeGen/include/Luau/IrVisitUseDef.h
+    CodeGen/include/Luau/Label.h
+    CodeGen/include/Luau/LoweringStats.h
+    CodeGen/include/Luau/OptimizeConstProp.h
+    CodeGen/include/Luau/OptimizeDeadStore.h
+    CodeGen/include/Luau/RegisterA64.h
+    CodeGen/include/Luau/RegisterX64.h
+
+    CodeGen/src/BytecodeAnalysis.cpp
+    CodeGen/src/BytecodeSummary.cpp
+    CodeGen/src/IrAnalysis.cpp
+    CodeGen/src/IrBuilder.cpp
+    CodeGen/src/IrDump.cpp
+    CodeGen/src/IrPipeline.cpp
+    CodeGen/src/IrTranslateBuiltins.cpp
+    CodeGen/src/IrTranslation.cpp
+    CodeGen/src/IrUtils.cpp
+    CodeGen/src/OptimizeConstProp.cpp
+    CodeGen/src/OptimizeDeadStore.cpp
+
+    CodeGen/src/BitUtils.h
+    CodeGen/src/ByteUtils.h
+    CodeGen/src/IrTranslateBuiltins.h
+    CodeGen/src/IrTranslation.h
 )
 
 # Luau.VM Sources
