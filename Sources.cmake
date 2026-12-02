@@ -145,6 +145,7 @@ target_sources(Luau.CodeGen PRIVATE
     CodeGen/include/Luau/UnwindBuilder.h
     CodeGen/include/Luau/UnwindBuilderDwarf2.h
     CodeGen/include/Luau/UnwindBuilderWin.h
+    CodeGen/include/Luau/WasmBuilder.h
     CodeGen/include/Luau/BytecodeAnalysis.h
     CodeGen/include/Luau/BytecodeSummary.h
     CodeGen/include/luacodegen.h
@@ -182,6 +183,7 @@ target_sources(Luau.CodeGen PRIVATE
     CodeGen/src/OptimizeFinalX64.cpp
     CodeGen/src/UnwindBuilderDwarf2.cpp
     CodeGen/src/UnwindBuilderWin.cpp
+    CodeGen/src/WasmBuilder.cpp
     CodeGen/src/BytecodeAnalysis.cpp
     CodeGen/src/BytecodeSummary.cpp
     CodeGen/src/SharedCodeAllocator.cpp
@@ -596,6 +598,7 @@ if(TARGET Luau.UnitTest)
         tests/Variant.test.cpp
         tests/VecDeque.test.cpp
         tests/VisitType.test.cpp
+        tests/WasmBuilder.test.cpp
         tests/main.cpp)
 endif()
 
@@ -613,6 +616,7 @@ if(TARGET Luau.Conformance)
         tests/GcTableSlices.test.cpp
         tests/IrLowering.test.cpp
         tests/SharedCodeAllocator.test.cpp
+        tests/WasmBuilder.test.cpp
         tests/main.cpp)
 endif()
 
