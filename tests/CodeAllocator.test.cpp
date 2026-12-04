@@ -16,6 +16,11 @@
 
 #include <string.h>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 using namespace Luau::CodeGen;
 
 TEST_SUITE_BEGIN("CodeAllocation");
@@ -130,6 +135,161 @@ TEST_CASE("CodeAllocationFailure")
     allocator.deallocate(result2);
     allocator.deallocate(result3);
 }
+
+TEST_CASE("CodeAllocationReusesFreedPages")
+{
+    // One block, so every allocation past the first block's worth fits only in pages an earlier one freed
+    size_t blockSize = 256 * 1024;
+    size_t maxTotalSize = 256 * 1024;
+    CodeAllocator allocator(blockSize, maxTotalSize);
+
+    std::vector<uint8_t> data(100);
+    std::vector<uint8_t> code(16 * 1024);
+
+    for (int i = 0; i < 1000; ++i)
+    {
+        for (size_t k = 0; k < data.size(); ++k)
+            data[k] = uint8_t(i + k);
+        for (size_t k = 0; k < code.size(); ++k)
+            code[k] = uint8_t(i * 7 + k);
+
+        CodeAllocationData result = allocator.allocate(data.data(), data.size(), code.data(), code.size());
+        REQUIRE_MESSAGE(result.start != nullptr, "allocation " << i << " found no room in a block whose earlier allocations were all freed");
+        CHECK(memcmp(result.codeStart - data.size(), data.data(), data.size()) == 0);
+        CHECK(memcmp(result.codeStart, code.data(), code.size()) == 0);
+
+        allocator.deallocate(result);
+    }
+}
+
+TEST_CASE("CodeAllocationReuseKeepsLiveAllocationsApart")
+{
+    size_t blockSize = 512 * 1024;
+    size_t maxTotalSize = 1024 * 1024;
+    CodeAllocator allocator(blockSize, maxTotalSize);
+
+    struct Live
+    {
+        CodeAllocationData allocation;
+        std::vector<uint8_t> code;
+    };
+    std::vector<Live> live;
+
+    for (int i = 0; i < 3000; ++i)
+    {
+        std::vector<uint8_t> code(1 + (size_t(i) * 2654435761u) % (24 * 1024));
+        for (size_t k = 0; k < code.size(); ++k)
+            code[k] = uint8_t(i * 13 + k * 3);
+
+        std::vector<uint8_t> data((i % 3) == 0 ? 0 : 1 + i % 200);
+
+        CodeAllocationData result = allocator.allocate(data.data(), data.size(), code.data(), code.size());
+        REQUIRE_MESSAGE(result.start != nullptr, "allocation " << i << " found no room with " << live.size() << " allocations live");
+
+        for (const Live& other : live)
+        {
+            bool apart = result.allocationStart + result.allocationSize <= other.allocation.allocationStart ||
+                         other.allocation.allocationStart + other.allocation.allocationSize <= result.allocationStart;
+            REQUIRE_MESSAGE(apart, "allocation " << i << " overlaps a live allocation");
+        }
+
+        live.push_back({result, std::move(code)});
+
+        // Free one of the live allocations, chosen so that frees happen out of allocation order
+        if (live.size() > 16)
+        {
+            size_t victim = (size_t(i) * 40503u) % live.size();
+            CHECK(memcmp(live[victim].allocation.codeStart, live[victim].code.data(), live[victim].code.size()) == 0);
+            allocator.deallocate(live[victim].allocation);
+            live.erase(live.begin() + victim);
+        }
+    }
+
+    for (const Live& l : live)
+    {
+        CHECK(memcmp(l.allocation.codeStart, l.code.data(), l.code.size()) == 0);
+        allocator.deallocate(l.allocation);
+    }
+}
+
+TEST_CASE("CodeAllocationReuseKeepsTheUnwindHeader")
+{
+    struct Info
+    {
+        uint8_t* block = nullptr;
+    };
+    Info info;
+
+    size_t blockSize = 1024 * 1024;
+    size_t maxTotalSize = 1024 * 1024;
+    CodeAllocator allocator(blockSize, maxTotalSize);
+
+    allocator.context = &info;
+    allocator.createBlockUnwindInfo = [](void* context, uint8_t* block, size_t blockSize, size_t& beginOffset) -> void*
+    {
+        Info& info = *(Info*)context;
+        memset(block, 0xAB, 64);
+        beginOffset = 64;
+        info.block = block;
+        return new int(7);
+    };
+    allocator.destroyBlockUnwindInfo = [](void* context, void* unwindData)
+    {
+        delete (int*)unwindData;
+    };
+
+    std::vector<uint8_t> code(3 * 4096);
+
+    CodeAllocationData first = allocator.allocate(nullptr, 0, code.data(), code.size());
+    REQUIRE(first.start != nullptr);
+    CHECK(first.allocationStart == info.block);
+    allocator.deallocate(first);
+
+    // The freed range begins after the block's first page, which holds the unwind information
+    CodeAllocationData second = allocator.allocate(nullptr, 0, code.data(), 4096);
+    REQUIRE(second.start != nullptr);
+    CHECK(second.allocationStart == info.block + CodeAllocator::alignToPageSize(64));
+
+    for (size_t k = 0; k < 64; ++k)
+        CHECK(info.block[k] == 0xAB);
+
+    allocator.deallocate(second);
+
+    for (size_t k = 0; k < 64; ++k)
+        CHECK(info.block[k] == 0xAB);
+}
+
+#if defined(__linux__)
+TEST_CASE("CodeAllocationHandsFreedPagesBack")
+{
+    size_t blockSize = 1024 * 1024;
+    size_t maxTotalSize = 1024 * 1024;
+    CodeAllocator allocator(blockSize, maxTotalSize);
+
+    std::vector<uint8_t> code(64 * 1024, 0xCC);
+
+    CodeAllocationData result = allocator.allocate(nullptr, 0, code.data(), code.size());
+    REQUIRE(result.start != nullptr);
+
+    size_t pageSize = size_t(sysconf(_SC_PAGESIZE));
+    size_t pages = result.allocationSize / pageSize;
+    std::vector<unsigned char> resident(pages);
+
+    REQUIRE(mincore(result.allocationStart, result.allocationSize, resident.data()) == 0);
+    size_t residentBefore = 0;
+    for (unsigned char r : resident)
+        residentBefore += r & 1;
+    CHECK(residentBefore == pages);
+
+    allocator.deallocate(result);
+
+    REQUIRE(mincore(result.allocationStart, result.allocationSize, resident.data()) == 0);
+    size_t residentAfter = 0;
+    for (unsigned char r : resident)
+        residentAfter += r & 1;
+    CHECK(residentAfter == 0);
+}
+#endif
 
 TEST_CASE("CodeAllocationProtectData")
 {
