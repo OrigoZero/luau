@@ -3,6 +3,8 @@
 
 #include "Luau/CodeGenCommon.h"
 
+#include <iterator>
+
 #include <string.h>
 
 #if defined(_WIN32)
@@ -75,6 +77,25 @@ static void freePagesImpl(uint8_t* mem, size_t size)
     return VirtualProtect(mem, size, PAGE_READONLY, &oldProtect) != 0;
 }
 
+// Hands the physical pages of a freed range back to the system; the range stays reserved
+static void releasePagesImpl(uint8_t* mem, size_t size)
+{
+    CODEGEN_ASSERT((uintptr_t(mem) & (kPageSize - 1)) == 0);
+    CODEGEN_ASSERT(size == Luau::CodeGen::CodeAllocator::alignToPageSize(size));
+
+    if (VirtualFree(mem, size, MEM_DECOMMIT) == 0)
+        CODEGEN_ASSERT(!"Failed to decommit freed code pages");
+}
+
+// Commits a released range again, readable and writable, before it holds a new allocation
+[[nodiscard]] static bool reclaimPagesImpl(uint8_t* mem, size_t size)
+{
+    CODEGEN_ASSERT((uintptr_t(mem) & (kPageSize - 1)) == 0);
+    CODEGEN_ASSERT(size == Luau::CodeGen::CodeAllocator::alignToPageSize(size));
+
+    return VirtualAlloc(mem, size, MEM_COMMIT, PAGE_READWRITE) == mem;
+}
+
 static void flushInstructionCache(uint8_t* mem, size_t size)
 {
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_APP | WINAPI_PARTITION_SYSTEM)
@@ -126,6 +147,31 @@ static void freePagesImpl(uint8_t* mem, size_t size)
     CODEGEN_ASSERT(size == Luau::CodeGen::CodeAllocator::alignToPageSize(size));
 
     return mprotect(mem, size, PROT_READ) == 0;
+}
+
+// Hands the physical pages of a freed range back to the system; the range stays mapped readable and writable
+static void releasePagesImpl(uint8_t* mem, size_t size)
+{
+    CODEGEN_ASSERT((uintptr_t(mem) & (kPageSize - 1)) == 0);
+    CODEGEN_ASSERT(size == Luau::CodeGen::CodeAllocator::alignToPageSize(size));
+
+#ifdef __APPLE__
+    int advice = MADV_FREE;
+#else
+    int advice = MADV_DONTNEED;
+#endif
+
+    if (madvise(mem, size, advice) != 0)
+        CODEGEN_ASSERT(!"Failed to release freed code pages");
+}
+
+// A released range is mapped readable and writable, and the system supplies its pages again as they are written
+[[nodiscard]] static bool reclaimPagesImpl(uint8_t* mem, size_t size)
+{
+    CODEGEN_ASSERT((uintptr_t(mem) & (kPageSize - 1)) == 0);
+    CODEGEN_ASSERT(size == Luau::CodeGen::CodeAllocator::alignToPageSize(size));
+
+    return true;
 }
 
 static void flushInstructionCache(uint8_t* mem, size_t size)
@@ -180,31 +226,52 @@ CodeAllocator::~CodeAllocator()
 
 CodeAllocationData CodeAllocator::allocate(const uint8_t* data, size_t dataSize, const uint8_t* code, size_t codeSize)
 {
+    // Function has to fit into a single block with unwinding information
+    if (dataSize != 0)
+    {
+        if (alignToPageSize(kMaxReservedDataSize + dataSize) + codeSize > blockSize)
+            return {};
+    }
+    else if (codeSize > blockSize - kMaxReservedDataSize)
+    {
+        return {};
+    }
+
+    // A freed range starts on a page boundary with no unwind information in front of it, so an allocation taking one
+    // starts at its beginning
+    size_t reusedSize = dataSize != 0 ? alignToPageSize(alignToPageSize(dataSize) + codeSize) : alignToPageSize(codeSize);
+    uint8_t* reused = reusedSize != 0 ? takeFreeRange(reusedSize) : nullptr;
+
     size_t startOffset = 0;
     size_t codeOffset;
     size_t dataOffset;
     size_t pageAlignedSize;
     size_t totalSize;
 
-    if (dataSize != 0)
+    if (reused == nullptr)
     {
         // Data and code sections occupy separate page ranges so that data can be made read-only
         // and code can be made executable independently. The code section starts on the first page
         // boundary after the unwind info header and data.
-
-        // Function has to fit into a single block with unwinding information
-        if (alignToPageSize(kMaxReservedDataSize + dataSize) + codeSize > blockSize)
-            return {};
+        size_t neededSize = dataSize != 0 ? alignToPageSize(dataSize) + codeSize : codeSize;
 
         // We might need a new block
-        if (alignToPageSize(dataSize) + codeSize > size_t(blockEnd - blockPos))
+        if (neededSize > size_t(blockEnd - blockPos))
         {
             if (!allocateNewBlock(startOffset))
                 return {};
 
-            CODEGEN_ASSERT(alignToPageSize(startOffset + dataSize) + codeSize <= size_t(blockEnd - blockPos));
+            if (dataSize != 0)
+                CODEGEN_ASSERT(alignToPageSize(startOffset + dataSize) + codeSize <= size_t(blockEnd - blockPos));
+            else
+                CODEGEN_ASSERT(codeSize <= size_t(blockEnd - blockPos));
         }
+    }
 
+    uint8_t* allocationStart = reused != nullptr ? reused : blockPos;
+
+    if (dataSize != 0)
+    {
         codeOffset = alignToPageSize(startOffset + dataSize);
         dataOffset = codeOffset - dataSize;
         totalSize = alignToPageSize(dataSize) + codeSize;
@@ -214,56 +281,48 @@ CodeAllocationData CodeAllocator::allocate(const uint8_t* data, size_t dataSize,
     {
         // No data to protect — code starts directly after the unwind info header
         totalSize = codeSize;
-
-        if (totalSize > blockSize - kMaxReservedDataSize)
-            return {};
-
-        if (totalSize > size_t(blockEnd - blockPos))
-        {
-            if (!allocateNewBlock(startOffset))
-                return {};
-
-            CODEGEN_ASSERT(totalSize <= size_t(blockEnd - blockPos));
-        }
-
         dataOffset = startOffset;
         codeOffset = startOffset;
         pageAlignedSize = alignToPageSize(startOffset + totalSize);
     }
 
-    CODEGEN_ASSERT((uintptr_t(blockPos) & (kPageSize - 1)) == 0); // Allocation starts on page boundary
+    CODEGEN_ASSERT((uintptr_t(allocationStart) & (kPageSize - 1)) == 0); // Allocation starts on page boundary
+    CODEGEN_ASSERT(reused == nullptr || pageAlignedSize == reusedSize);
 
     if (dataSize != 0)
-        memcpy(blockPos + dataOffset, data, dataSize);
+        memcpy(allocationStart + dataOffset, data, dataSize);
     if (codeSize != 0)
-        memcpy(blockPos + codeOffset, code, codeSize);
+        memcpy(allocationStart + codeOffset, code, codeSize);
 
     if (dataSize != 0)
     {
         // Make data pages read-only and code pages executable independently
-        if (!makePagesReadOnly(blockPos, codeOffset))
+        if (!makePagesReadOnly(allocationStart, codeOffset))
             return {};
-        if (!makePagesExecutable(blockPos + codeOffset, pageAlignedSize - codeOffset))
+        if (!makePagesExecutable(allocationStart + codeOffset, pageAlignedSize - codeOffset))
             return {};
     }
     else
     {
-        if (!makePagesExecutable(blockPos, pageAlignedSize))
+        if (!makePagesExecutable(allocationStart, pageAlignedSize))
             return {};
     }
 
     liveAllocations++;
 
-    flushInstructionCache(blockPos + codeOffset, codeSize);
+    flushInstructionCache(allocationStart + codeOffset, codeSize);
 
     CodeAllocationData result;
 
-    result.start = blockPos + startOffset;
+    result.start = allocationStart + startOffset;
     result.size = totalSize;
-    result.codeStart = blockPos + codeOffset;
+    result.codeStart = allocationStart + codeOffset;
 
-    result.allocationStart = blockPos;
+    result.allocationStart = allocationStart;
     result.allocationSize = pageAlignedSize;
+
+    if (reused != nullptr)
+        return result;
 
     // Ensure that future allocations from the block start from a page boundary.
     // This is important since we use W^X, and writing to the previous page would require briefly removing
@@ -294,7 +353,85 @@ void CodeAllocator::deallocate(CodeAllocationData codeAllocationData)
     CODEGEN_ASSERT(liveAllocations != 0);
     liveAllocations--;
 
-    // TODO: new allocations should be able to reuse the freed pages (but note that first block page contains unwind data)
+    uint8_t* start = codeAllocationData.allocationStart;
+    uint8_t* end = codeAllocationData.allocationStart + codeAllocationData.allocationSize;
+
+    size_t block = blockIndexOf(start);
+    CODEGEN_ASSERT(block < blocks.size());
+
+    // The pages at the start of a block hold its unwind information, which stays for as long as the block does
+    uint8_t* headerEnd = blocks[block] + blockHeaderSizes[block];
+    if (start < headerEnd)
+        start = headerEnd;
+
+    if (start >= end)
+        return;
+
+    releasePagesImpl(start, size_t(end - start));
+    addFreeRange(start, size_t(end - start));
+}
+
+uint8_t* CodeAllocator::takeFreeRange(size_t size)
+{
+    CODEGEN_ASSERT(size == alignToPageSize(size));
+
+    for (auto it = freeRanges.begin(); it != freeRanges.end(); ++it)
+    {
+        if (it->second < size)
+            continue;
+
+        uint8_t* start = it->first;
+        size_t rest = it->second - size;
+
+        if (!reclaimPagesImpl(start, size))
+            return nullptr;
+
+        freeRanges.erase(it);
+
+        if (rest != 0)
+            freeRanges.emplace(start + size, rest);
+
+        return start;
+    }
+
+    return nullptr;
+}
+
+void CodeAllocator::addFreeRange(uint8_t* start, size_t size)
+{
+    size_t block = blockIndexOf(start);
+
+    auto next = freeRanges.lower_bound(start);
+
+    if (next != freeRanges.end() && next->first == start + size && blockIndexOf(next->first) == block)
+    {
+        size += next->second;
+        next = freeRanges.erase(next);
+    }
+
+    if (next != freeRanges.begin())
+    {
+        auto prev = std::prev(next);
+
+        if (prev->first + prev->second == start && blockIndexOf(prev->first) == block)
+        {
+            prev->second += size;
+            return;
+        }
+    }
+
+    freeRanges.emplace(start, size);
+}
+
+size_t CodeAllocator::blockIndexOf(const uint8_t* mem) const
+{
+    for (size_t i = 0; i < blocks.size(); ++i)
+    {
+        if (mem >= blocks[i] && mem < blocks[i] + blockSize)
+            return i;
+    }
+
+    return blocks.size();
 }
 
 bool CodeAllocator::allocateNewBlock(size_t& unwindInfoSize)
@@ -312,6 +449,7 @@ bool CodeAllocator::allocateNewBlock(size_t& unwindInfoSize)
     blockEnd = block + blockSize;
 
     blocks.push_back(block);
+    blockHeaderSizes.push_back(0);
 
     if (createBlockUnwindInfo)
     {
@@ -326,6 +464,7 @@ bool CodeAllocator::allocateNewBlock(size_t& unwindInfoSize)
             return false;
 
         unwindInfos.push_back(unwindInfo);
+        blockHeaderSizes.back() = alignToPageSize(unwindInfoSize);
     }
 
     return true;

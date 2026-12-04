@@ -4,6 +4,7 @@
 #include "Luau/CodeAllocationData.h"
 #include "Luau/CodeGenOptions.h"
 
+#include <map>
 #include <vector>
 
 #include <stddef.h>
@@ -27,8 +28,8 @@ struct CodeAllocator
     // It's important to group functions together so that page alignment won't result in a lot of wasted space
     CodeAllocationData allocate(const uint8_t* data, size_t dataSize, const uint8_t* code, size_t codeSize);
 
-    // Marks executable page area as no longer executable
-    // Freed allocation area can be reused for future allocations
+    // Marks executable page area as no longer executable and hands its physical pages back to the system
+    // Freed allocation area is reused for future allocations
     void deallocate(CodeAllocationData codeAllocationData);
 
     // Provided to unwind info callbacks
@@ -51,6 +52,16 @@ private:
 
     bool allocateNewBlock(size_t& unwindInfoSize);
 
+    // Takes a free page range that holds 'size' bytes, leaving the rest of the range free
+    // Returns nullptr when no free range is large enough
+    uint8_t* takeFreeRange(size_t size);
+
+    // Records [start, start + size) as free, merging it with the free ranges of the same block it touches
+    void addFreeRange(uint8_t* start, size_t size);
+
+    // The block holding 'mem', or blocks.size() when no block does
+    size_t blockIndexOf(const uint8_t* mem) const;
+
     uint8_t* allocatePages(size_t size) const;
     void freePages(uint8_t* mem, size_t size) const;
 
@@ -61,6 +72,13 @@ private:
     // All allocated blocks
     std::vector<uint8_t*> blocks;
     std::vector<void*> unwindInfos;
+
+    // Bytes at the start of each block that hold its unwind information, rounded up to whole pages
+    // These pages stay in place for as long as the block exists
+    std::vector<size_t> blockHeaderSizes;
+
+    // Page ranges freed by 'deallocate', by start address; each range lies within one block
+    std::map<uint8_t*, size_t> freeRanges;
 
     size_t blockSize = 0;
     size_t maxTotalSize = 0;
