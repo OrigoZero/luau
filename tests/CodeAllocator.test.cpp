@@ -69,6 +69,42 @@ TEST_CASE("CodeAllocationCallbacks")
     CHECK(allocationData.bytesFreed == blockSize);
 }
 
+TEST_CASE("SharedCodeGenContextReportsItsAllocations")
+{
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    struct Reserved
+    {
+        size_t bytes = 0;
+        size_t calls = 0;
+    };
+    Reserved reserved;
+
+    const auto allocationCallback = [](void* context, void* oldPointer, size_t oldSize, void* newPointer, size_t newSize)
+    {
+        Reserved& reserved = *static_cast<Reserved*>(context);
+        reserved.calls++;
+        if (oldPointer != nullptr)
+            reserved.bytes -= oldSize;
+        if (newPointer != nullptr)
+            reserved.bytes += newSize;
+    };
+
+    const size_t blockSize = 1024 * 1024;
+
+    {
+        UniqueSharedCodeGenContext context = createSharedCodeGenContext(blockSize, blockSize, allocationCallback, &reserved);
+        REQUIRE(context);
+
+        // The context's entry gate lives in the first block
+        CHECK(reserved.bytes == blockSize);
+    }
+
+    CHECK(reserved.bytes == 0);
+    CHECK(reserved.calls == 2);
+}
+
 TEST_CASE("CodeAllocationFailure")
 {
     size_t blockSize = 3000;
