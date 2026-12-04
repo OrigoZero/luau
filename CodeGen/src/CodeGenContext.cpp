@@ -344,7 +344,7 @@ void SharedCodeGenContext::onDestroyFunction(void* execdata) noexcept
     void* allocationCallbackContext
 )
 {
-    UniqueSharedCodeGenContext codeGenContext{new SharedCodeGenContext{blockSize, maxTotalSize, nullptr, nullptr}};
+    UniqueSharedCodeGenContext codeGenContext{new SharedCodeGenContext{blockSize, maxTotalSize, allocationCallback, allocationCallbackContext}};
 
     if (!codeGenContext->initHeaderFunctions())
         return {};
