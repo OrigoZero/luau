@@ -2843,12 +2843,19 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         regs.spill(index);
 
-        Label self;
+        Label self, next;
 
+        // With an interrupt installed, the safepoint counts down the interrupt's stride the way the interpreter does,
+        // and the handler calls the interrupt at the safepoint that completes it
         build.ldr(x0, mem(rGlobalState, offsetof(global_State, cb.interrupt)));
-        build.cbnz(x0, self);
+        build.cbz(x0, next);
+        build.ldr(w1, mem(rGlobalState, offsetof(global_State, interruptcountdown)));
+        build.sub(w1, w1, uint16_t(1));
+        build.str(w1, mem(rGlobalState, offsetof(global_State, interruptcountdown)));
+        build.cmp(w1, uint16_t(0));
+        build.b(ConditionA64::LessEqual, self);
 
-        Label next = build.setLabel();
+        build.setLabel(next);
 
         interruptHandlers.push_back({self, uintOp(OP_A(inst)), next});
         break;

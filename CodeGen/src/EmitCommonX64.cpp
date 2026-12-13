@@ -385,15 +385,24 @@ void emitInterrupt(AssemblyBuilderX64& build)
     build.mov(rax, qword[rState + offsetof(lua_State, ci)]);
     build.mov(qword[rax + offsetof(CallInfo, savedpc)], rcx);
 
-    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
+    // The call stands for the safepoints of the stride counted down so far; start the next stride
+    // r8d = interruptload - interruptcountdown
     build.mov(rax, qword[rState + offsetof(lua_State, global)]);
+    build.mov(r8d, dword[rax + offsetof(global_State, interruptload)]);
+    build.sub(r8d, dword[rax + offsetof(global_State, interruptcountdown)]);
+    build.mov(r9d, dword[rax + offsetof(global_State, interruptstride)]);
+    build.mov(dword[rax + offsetof(global_State, interruptcountdown)], r9d);
+    build.mov(dword[rax + offsetof(global_State, interruptload)], r9d);
+
+    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
     build.mov(rax, qword[rax + offsetof(global_State, cb.interrupt)]);
     build.test(rax, rax);
     build.jcc(ConditionX64::Zero, skip);
 
-    // Call interrupt
+    // Call interrupt, passing minus the safepoints the call stands for
     build.mov(rArg1, rState);
-    build.mov(dwordReg(rArg2), -1);
+    build.mov(dwordReg(rArg2), r8d);
+    build.neg(dwordReg(rArg2));
     build.call(rax);
 
     // Check if we need to exit
