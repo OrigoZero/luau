@@ -67,8 +67,17 @@ static void emitInterrupt(AssemblyBuilderA64& build)
     // Stash return address in rBase; we need to reload rBase anyway
     build.mov(rBase, x1);
 
-    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
+    // The call stands for the safepoints of the stride counted down so far; start the next stride
+    // w3 = interruptload - interruptcountdown
     build.ldr(x2, mem(rState, offsetof(lua_State, global)));
+    build.ldr(w3, mem(x2, offsetof(global_State, interruptload)));
+    build.ldr(w4, mem(x2, offsetof(global_State, interruptcountdown)));
+    build.sub(w3, w3, w4);
+    build.ldr(w4, mem(x2, offsetof(global_State, interruptstride)));
+    build.str(w4, mem(x2, offsetof(global_State, interruptcountdown)));
+    build.str(w4, mem(x2, offsetof(global_State, interruptload)));
+
+    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
     build.ldr(x2, mem(x2, offsetof(global_State, cb.interrupt)));
     build.cbz(x2, skip);
 
@@ -77,9 +86,9 @@ static void emitInterrupt(AssemblyBuilderA64& build)
     build.ldr(x1, mem(rState, offsetof(lua_State, ci)));
     build.str(x0, mem(x1, offsetof(CallInfo, savedpc)));
 
-    // Call interrupt
+    // Call interrupt, passing minus the safepoints the call stands for
     build.mov(x0, rState);
-    build.mov(w1, -1);
+    build.neg(w1, w3);
     build.blr(x2);
 
     // Check if we need to exit

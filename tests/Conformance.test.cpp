@@ -4367,6 +4367,11 @@ TEST_CASE("InterruptStride")
     StateRef globalState(luaL_newstate(), lua_close);
     lua_State* L = globalState.get();
 
+    // With --codegen the chunks below run as native code, whose safepoints count the same stride
+    bool native = codegen && luau_codegen_supported();
+    if (native)
+        luau_codegen_create(L);
+
     static int calls;
     static int stood;
 
@@ -4379,16 +4384,28 @@ TEST_CASE("InterruptStride")
         stood += -gc;
     };
 
+    auto load = [&](const char* source)
+    {
+        size_t bytecodeSize = 0;
+        char* bytecode = luau_compile(source, strlen(source), nullptr, &bytecodeSize);
+        REQUIRE(luau_load(L, "=stride", bytecode, bytecodeSize, 0) == 0);
+        free(bytecode);
+
+        if (native)
+        {
+            Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+            CHECK(Luau::CodeGen::compile(L, -1, nativeOptions).result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        }
+    };
+
     const char* source = "local n = 0 for i = 1, 1000 do n += i end return n";
-    size_t bytecodeSize = 0;
-    char* bytecode = luau_compile(source, strlen(source), nullptr, &bytecodeSize);
 
     auto run = [&](int stride)
     {
         lua_setinterruptstride(L, stride);
         calls = 0;
         stood = 0;
-        REQUIRE(luau_load(L, "=stride", bytecode, bytecodeSize, 0) == 0);
+        load(source);
         REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
         CHECK(lua_tonumber(L, -1) == 500500);
         lua_pop(L, 1);
@@ -4415,13 +4432,34 @@ TEST_CASE("InterruptStride")
     lua_interruptatnext(L);
     calls = 0;
     stood = 0;
-    REQUIRE(luau_load(L, "=stride", bytecode, bytecodeSize, 0) == 0);
+    load(source);
     REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
     lua_pop(L, 1);
     CHECK(calls == 1);
     CHECK(stood == 1);
 
-    free(bytecode);
+    // An interrupt that errors at the call ending a stride stops a loop that never ends.
+    lua_callbacks(L)->interrupt = [](lua_State* L, int gc)
+    {
+        if (gc >= 0)
+            return;
+
+        calls++;
+        stood += -gc;
+
+        if (calls == 10)
+            luaL_error(L, "timeout");
+    };
+
+    lua_setinterruptstride(L, 32);
+    calls = 0;
+    stood = 0;
+    load("local n = 0 while true do n += 1 end");
+    CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "timeout") != nullptr);
+    lua_pop(L, 1);
+    CHECK(calls == 10);
+    CHECK(stood == 320);
 }
 
 TEST_CASE("UserdataApi")
