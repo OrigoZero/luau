@@ -152,11 +152,9 @@ bb_0:
  vcvttsd2si  eax,xmm0
   INTERRUPT 0u
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L12
  dec         dword ptr [rax+<offset>]
- jle         .L13
-.L12:
+ jle         .L12
+.L13:
   STORE_INT R0, %1
  vcvttsd2si  eax,qword ptr [r14+010h]
  mov         dword ptr [r14],eax
@@ -201,11 +199,9 @@ bb_0:
  vcvttsd2si  eax,xmm0
   INTERRUPT 0u
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L12
  dec         dword ptr [rax+<offset>]
- jle         .L13
-.L12:
+ jle         .L12
+.L13:
   STORE_INT R0, %1
  vcvttsd2si  eax,qword ptr [r14+020h]
  mov         dword ptr [r14],eax
@@ -260,11 +256,9 @@ bb_0:
   INTERRUPT 0u
  mov         dword ptr [rsp+048h],eax
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L12
  dec         dword ptr [rax+<offset>]
- jle         .L13
-.L12:
+ jle         .L12
+.L13:
   STORE_INT R3, %3
  mov         eax,dword ptr [rsp+048h]
  mov         dword ptr [r14+030h],eax
@@ -326,11 +320,9 @@ bb_0:
  vmovsd      qword ptr [r14+040h],xmm0
  mov         dword ptr [r14+04Ch],0
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L12
  dec         dword ptr [rax+<offset>]
- jle         .L13
-.L12:
+ jle         .L12
+.L13:
   STORE_DOUBLE R2, %5
  vmovsd      xmm0,qword ptr [r14+040h]
  vmovsd      qword ptr [r14+020h],xmm0
@@ -399,11 +391,9 @@ bb_0:
   INTERRUPT 0u
  vmovsd      qword ptr [rsp+048h],xmm0
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L13
  dec         dword ptr [rax+<offset>]
- jle         .L14
-.L13:
+ jle         .L13
+.L14:
   STORE_DOUBLE R3, %6
  vmovsd      xmm0,qword ptr [rsp+048h]
  vmovsd      qword ptr [r14+030h],xmm0
@@ -481,11 +471,9 @@ bb_0:
  mov         dword ptr [rsp+048h],eax
  mov         dword ptr [rsp+04Ch],edx
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L12
  dec         dword ptr [rax+<offset>]
- jle         .L13
-.L12:
+ jle         .L12
+.L13:
   %7 = INT_TO_NUM %1
  mov         eax,dword ptr [rsp+048h]
  vcvtsi2sd   xmm0,xmm0,eax
@@ -569,11 +557,9 @@ bb_0:
  vmovsd      qword ptr [r14+050h],xmm0
  mov         dword ptr [r14+05Ch],0
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L12
  dec         dword ptr [rax+<offset>]
- jle         .L13
-.L12:
+ jle         .L12
+.L13:
   STORE_DOUBLE R2, %5
  vmovsd      xmm0,qword ptr [r14+050h]
  vmovsd      qword ptr [r14+020h],xmm0
@@ -647,11 +633,9 @@ bb_1:
  mov         dword ptr [rsp+048h],eax
   ; spill %1 (int eax) to slot 0
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L14
  dec         dword ptr [rax+<offset>]
- jle         .L15
-.L14:
+ jle         .L14
+.L15:
   STORE_INT R0, %1
  mov         eax,dword ptr [rsp+048h]
   ; restore %1 (int eax) from slot 0
@@ -735,9 +719,9 @@ bb_exit_1:
   JUMP exit(0)
  jmp         .L12
 ; interrupt handlers
-.L14:
+.L13:
  mov         eax,1
- lea         rbx,.L13
+ lea         rbx,.L14
  jmp         .L5
 ; exit handlers
 .L12:
@@ -825,9 +809,9 @@ bb_exit_1:
   JUMP exit(0)
  jmp         .L12
 ; interrupt handlers
-.L14:
+.L13:
  mov         eax,1
- lea         rbx,.L13
+ lea         rbx,.L14
  jmp         .L5
 ; exit handlers
 .L12:
@@ -916,11 +900,9 @@ bb_0:
  mov         dword ptr [r14+04Ch],0
   ; evict %5 (double xmm0) into R4 [lazy]
  mov         rax,qword ptr [r15+<offset>]
- cmp         qword ptr [rax+<offset>],0
- je          .L13
  dec         dword ptr [rax+<offset>]
- jle         .L14
-.L13:
+ jle         .L13
+.L14:
   STORE_DOUBLE R2, %5
  vmovsd      xmm0,qword ptr [r14+040h]
   ; restore %5 (double xmm0) from R4

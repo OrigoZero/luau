@@ -379,31 +379,31 @@ void emitInterrupt(AssemblyBuilderX64& build)
 
     Label skip;
 
+    // The stride is complete: the call stands for the safepoints counted down since the last one; start the next stride
+    // r8d = interruptload - interruptcountdown
+    build.mov(rcx, qword[rState + offsetof(lua_State, global)]);
+    build.mov(r8d, dword[rcx + offsetof(global_State, interruptload)]);
+    build.sub(r8d, dword[rcx + offsetof(global_State, interruptcountdown)]);
+    build.mov(r9d, dword[rcx + offsetof(global_State, interruptstride)]);
+    build.mov(dword[rcx + offsetof(global_State, interruptcountdown)], r9d);
+    build.mov(dword[rcx + offsetof(global_State, interruptload)], r9d);
+
+    // Load interrupt handler; with none installed the safepoint returns to native code
+    build.mov(r10, qword[rcx + offsetof(global_State, cb.interrupt)]);
+    build.test(r10, r10);
+    build.jcc(ConditionX64::Zero, skip);
+
     // Update L->ci->savedpc; required in case interrupt errors
     build.mov(rcx, sCode);
     build.lea(rcx, addr[rcx + rax * sizeof(Instruction)]);
     build.mov(rax, qword[rState + offsetof(lua_State, ci)]);
     build.mov(qword[rax + offsetof(CallInfo, savedpc)], rcx);
 
-    // The call stands for the safepoints of the stride counted down so far; start the next stride
-    // r8d = interruptload - interruptcountdown
-    build.mov(rax, qword[rState + offsetof(lua_State, global)]);
-    build.mov(r8d, dword[rax + offsetof(global_State, interruptload)]);
-    build.sub(r8d, dword[rax + offsetof(global_State, interruptcountdown)]);
-    build.mov(r9d, dword[rax + offsetof(global_State, interruptstride)]);
-    build.mov(dword[rax + offsetof(global_State, interruptcountdown)], r9d);
-    build.mov(dword[rax + offsetof(global_State, interruptload)], r9d);
-
-    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
-    build.mov(rax, qword[rax + offsetof(global_State, cb.interrupt)]);
-    build.test(rax, rax);
-    build.jcc(ConditionX64::Zero, skip);
-
     // Call interrupt, passing minus the safepoints the call stands for
     build.mov(rArg1, rState);
     build.mov(dwordReg(rArg2), r8d);
     build.neg(dwordReg(rArg2));
-    build.call(rax);
+    build.call(r10);
 
     // Check if we need to exit
     build.mov(al, byte[rState + offsetof(lua_State, status)]);

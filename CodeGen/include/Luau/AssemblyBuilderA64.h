@@ -45,6 +45,7 @@ public:
     void add(RegisterA64 dst, RegisterA64 src1, uint16_t src2);
     void sub(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2, int shift = 0);
     void sub(RegisterA64 dst, RegisterA64 src1, uint16_t src2);
+    void subs(RegisterA64 dst, RegisterA64 src1, uint16_t src2); // sub that sets the flags
     void neg(RegisterA64 dst, RegisterA64 src);
     void mul(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
     void msub(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2, RegisterA64 src3);
