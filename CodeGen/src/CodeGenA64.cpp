@@ -67,7 +67,7 @@ static void emitInterrupt(AssemblyBuilderA64& build)
     // Stash return address in rBase; we need to reload rBase anyway
     build.mov(rBase, x1);
 
-    // The call stands for the safepoints of the stride counted down so far; start the next stride
+    // The stride is complete: the call stands for the safepoints counted down since the last one; start the next stride
     // w3 = interruptload - interruptcountdown
     build.ldr(x2, mem(rState, offsetof(lua_State, global)));
     build.ldr(w3, mem(x2, offsetof(global_State, interruptload)));
@@ -77,7 +77,7 @@ static void emitInterrupt(AssemblyBuilderA64& build)
     build.str(w4, mem(x2, offsetof(global_State, interruptcountdown)));
     build.str(w4, mem(x2, offsetof(global_State, interruptload)));
 
-    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
+    // Load interrupt handler; with none installed the safepoint returns to native code
     build.ldr(x2, mem(x2, offsetof(global_State, cb.interrupt)));
     build.cbz(x2, skip);
 

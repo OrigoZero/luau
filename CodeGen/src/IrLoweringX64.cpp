@@ -2626,17 +2626,15 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         ScopedRegX64 tmp{regs, SizeX64::qword};
 
-        Label self, next;
+        Label self;
 
-        // With an interrupt installed, the safepoint counts down the interrupt's stride the way the interpreter does,
-        // and the handler calls the interrupt at the safepoint that completes it
+        // The safepoint counts down the interrupt's stride, and the handler calls the interrupt, when one is installed,
+        // at the safepoint that completes it
         build.mov(tmp.reg, qword[rState + offsetof(lua_State, global)]);
-        build.cmp(qword[tmp.reg + offsetof(global_State, cb.interrupt)], 0);
-        build.jcc(ConditionX64::Equal, next);
         build.dec(dword[tmp.reg + offsetof(global_State, interruptcountdown)]);
         build.jcc(ConditionX64::LessEqual, self);
 
-        build.setLabel(next);
+        Label next = build.setLabel();
 
         interruptHandlers.push_back({self, pcpos, next});
         break;

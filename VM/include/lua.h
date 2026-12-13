@@ -683,11 +683,13 @@ typedef struct lua_Callbacks lua_Callbacks;
 
 LUA_API lua_Callbacks* lua_callbacks(lua_State* L);
 
-/* The interpreter's bytecode safepoints (loop back edges, call/ret) call `interrupt` at one safepoint
- * in every `stride` of them; the default stride of 1 calls it at every one. Such a call passes minus
- * the number of bytecode safepoints it stands for as `gc`: the one it is made at and those the stride
- * passed over since the call before it (-1 at a stride of 1). Native code, the string matcher and the
- * collector call it at each of their safepoints, the first two with -1.
+/* The bytecode safepoints (loop back edges, call/ret) of the interpreter and of native code call
+ * `interrupt` at one safepoint in every `stride` of them, counting both on one countdown; the default
+ * stride of 1 calls it at every one. Such a call passes minus the number of bytecode safepoints it
+ * stands for as `gc`: the one it is made at and those the stride passed over since the call before it
+ * (-1 at a stride of 1). The interpreter counts its safepoints while an interrupt is installed, and
+ * native code counts its safepoints always. The string matcher and the collector call it at each of
+ * their safepoints, the first with -1.
  *
  * The stride belongs to the VM's global state, shared by all coroutines, and is set on the thread
  * running the VM or while the VM runs no code; setting it starts a stride of the new length. */

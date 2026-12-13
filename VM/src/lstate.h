@@ -241,8 +241,8 @@ typedef struct global_State
 
     lua_Callbacks cb;
 
-    // The interpreter's bytecode safepoints call cb.interrupt at one safepoint in every
-    // `interruptstride`: `interruptcountdown` is the safepoints left before the next call, and
+    // The bytecode safepoints of the interpreter and of native code call cb.interrupt at one safepoint
+    // in every `interruptstride`: `interruptcountdown` is the safepoints left before the next call, and
     // `interruptload` the count it started from, which that call stands for.
     int interruptcountdown;
     int interruptload;

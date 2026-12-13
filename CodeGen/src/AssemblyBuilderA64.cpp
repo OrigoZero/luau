@@ -160,6 +160,13 @@ void AssemblyBuilderA64::sub(RegisterA64 dst, RegisterA64 src1, uint16_t src2)
     placeI12("sub", dst, src1, src2, 0b10'10001);
 }
 
+void AssemblyBuilderA64::subs(RegisterA64 dst, RegisterA64 src1, uint16_t src2)
+{
+    CODEGEN_ASSERT(dst != sp);
+
+    placeI12("subs", dst, src1, src2, 0b11'10001);
+}
+
 // dst = UInt(src3) - (UInt(src1) * UInt(src2));
 void AssemblyBuilderA64::msub(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2, RegisterA64 src3)
 {

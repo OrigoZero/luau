@@ -109,6 +109,8 @@ TEST_CASE_FIXTURE(AssemblyBuilderA64Fixture, "Binary")
     SINGLE_COMPARE(add(x3, x7, uint16_t(78)), 0x910138E3);
     SINGLE_COMPARE(add(w3, w7, uint16_t(78)), 0x110138E3);
     SINGLE_COMPARE(sub(w3, w7, uint16_t(78)), 0x510138E3);
+    SINGLE_COMPARE(subs(w3, w7, uint16_t(78)), 0x710138E3);
+    SINGLE_COMPARE(subs(x3, x7, uint16_t(78)), 0xF10138E3);
     SINGLE_COMPARE(cmp(w0, uint16_t(42)), 0x7100A81F);
 }
 
