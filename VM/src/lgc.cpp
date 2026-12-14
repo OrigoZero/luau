@@ -14,6 +14,7 @@
 #include "lclass.h"
 #include "lvector.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <cstddef>
@@ -410,6 +411,38 @@ static bool istableweak(global_State* g, LuaTable* h)
     return modev && (strchr(modev, 'k') != NULL || strchr(modev, 'v') != NULL);
 }
 
+// whether the sizes `h' states match the storage it holds, as every table operation leaves them: an array part of `sizearray' slots
+// whenever that is not zero, a node array whenever `lsizenode' is not zero, and a node count an int holds
+static bool istablesound(LuaTable* h)
+{
+    if (h->sizearray < 0 || (h->sizearray > 0 && h->array == NULL))
+        return false;
+    if (h->node == NULL || h->lsizenode > 30 || (h->node == &luaH_dummynode && h->lsizenode != 0))
+        return false;
+    return true;
+}
+
+// marking the slots of a table whose sizes do not match its storage reads memory the table does not own; this reports the table by its
+// address, its fields, the collector's state and its raw bytes (from 16 before its header to its end) through the assertion handler the
+// host installed, then ends the process
+LUAU_NOINLINE static void reportunsoundtable(global_State* g, LuaTable* h)
+{
+    static char report[1024];
+
+    int n = snprintf(report, sizeof(report),
+        "the collector reached a table whose sizes do not match its storage: table %p, memcat %d, readonly %d, lsizenode %d, sizearray %d, "
+        "lastfree %d, metatable %p, array %p, node %p, gclist %p; collector state %d, %s; bytes from header-16:",
+        (void*)h, int(h->memcat), int(h->readonly), int(h->lsizenode), h->sizearray, h->lastfree, (void*)h->metatable, (void*)h->array,
+        (void*)h->node, (void*)h->gclist, int(g->gcstate), g->gcpartial == h ? "traversed in slices" : "taken from the gray list");
+
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(h) - 16;
+    for (size_t i = 0; i < 16 + sizeof(LuaTable) && n > 0 && size_t(n) < sizeof(report) - 4; ++i)
+        n += snprintf(report + n, sizeof(report) - size_t(n), "%s%02x", i % 8 == 0 ? " " : "", bytes[i]);
+
+    Luau::assertCallHandler(report, __FILE__, __LINE__, "propagatemark");
+    LUAU_DEBUGBREAK();
+}
+
 // traverse the slots of a strong table below `from' down to `to', the array part above the hash part; returns the work done
 static size_t traversetableslots(global_State* g, LuaTable* h, int from, int to)
 {
@@ -447,6 +480,8 @@ static size_t propagatepartial(global_State* g)
 {
     LuaTable* h = g->gcpartial;
     int from = g->gcpartialpos;
+    if (LUAU_UNLIKELY(!istablesound(h)))
+        reportunsoundtable(g, h);
     LUAU_ASSERT(isblack(obj2gco(h)));
     LUAU_ASSERT(from > 0 && from <= tableslots(h));
 
@@ -627,6 +662,9 @@ static size_t propagatemark(global_State* g)
     {
         LuaTable* h = gco2h(o);
         g->gray = h->gclist;
+
+        if (LUAU_UNLIKELY(!istablesound(h)))
+            reportunsoundtable(g, h);
 
         // a large strong table is traversed in slices, except by the atomic phase, which has to finish marking
         if (g->gcstate != GCSatomic && tableslots(h) > GC_TABLESLICE && !istableweak(g, h))

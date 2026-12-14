@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 
 namespace
 {
@@ -107,6 +108,71 @@ struct SlicesFixture
         }
     }
 };
+
+} // namespace
+
+
+namespace
+{
+
+// the slices of `gcpartial' already traversed hold no white reference, and the position stays inside the table
+const char* partialViolation(lua_State* L)
+{
+    global_State* g = L->global;
+    LuaTable* h = g->gcpartial;
+    if (!h)
+        return nullptr;
+    if (h->tt != LUA_TTABLE)
+        return "gcpartial is not a table";
+    if (!isblack(obj2gco(h)))
+        return "gcpartial is not black";
+    if (g->gcstate != GCSpropagate && g->gcstate != GCSpropagateagain)
+        return "gcpartial is held outside propagation";
+
+    int hsize = h->node == &luaH_dummynode ? 0 : sizenode(h);
+    int slots = h->sizearray + hsize;
+    if (g->gcpartialpos <= 0 || g->gcpartialpos > slots)
+        return "gcpartialpos is outside the table";
+
+    for (int s = g->gcpartialpos; s < slots; ++s)
+    {
+        if (s >= hsize)
+        {
+            const TValue* v = &h->array[s - hsize];
+            if (iscollectable(v) && iswhite(gcvalue(v)))
+                return "a traversed array slot holds a white object";
+        }
+        else
+        {
+            LuaNode* n = gnode(h, s);
+            if (ttisnil(gval(n)))
+                continue;
+            if (iscollectable(gval(n)) && iswhite(gcvalue(gval(n))))
+                return "a traversed node holds a white value";
+            if (gkey(n)->tt >= LUA_TSTRING && gkey(n)->tt != LUA_TDEADKEY && iswhite(gkey(n)->value.gc))
+                return "a traversed node holds a white key";
+        }
+    }
+    return nullptr;
+}
+
+const char* gFuzzViolation = nullptr;
+int gFuzzChecks = 0;
+int gFuzzSliced = 0;
+
+void fuzzInterrupt(lua_State* L, int gc)
+{
+    if (gc >= 0 || gFuzzViolation)
+        return;
+    ++gFuzzChecks;
+    if (L->global->gcpartial)
+        ++gFuzzSliced;
+    if (const char* v = partialViolation(L))
+        gFuzzViolation = v;
+    lua_gc(L, LUA_GCSTEP, 1);
+    if (const char* v = partialViolation(L))
+        gFuzzViolation = v;
+}
 
 } // namespace
 
@@ -212,6 +278,190 @@ TEST_CASE_FIXTURE(SlicesFixture, "a_store_into_traversed_slots_keeps_the_stored_
     requireLiveEntries(big);
     collectAndReuse();
     run("assert(big[4096].tag == 'stored')");
+}
+
+
+TEST_CASE_FIXTURE(SlicesFixture, "random_table_work_keeps_the_sliced_table_invariant")
+{
+    gFuzzViolation = nullptr;
+    gFuzzChecks = 0;
+    gFuzzSliced = 0;
+    lua_gc(L, LUA_GCSETGOAL, 101);
+    lua_gc(L, LUA_GCSETSTEPSIZE, 1);
+    lua_callbacks(L)->interrupt = fuzzInterrupt;
+
+    const int seeds = 3;
+    lua_pushinteger(L, 200);
+    lua_setglobal(L, "ITER");
+
+    for (int seed = 1; seed <= seeds && !gFuzzViolation; ++seed)
+    {
+        INFO(seed);
+        lua_pushinteger(L, seed);
+        lua_setglobal(L, "SEED");
+        run(R"(
+        math.randomseed(SEED)
+        local pool = {}
+        local function obj(i) return { tag = i } end
+        local function big(kind)
+            local n = math.random(520, 3000)
+            local t
+            if kind == 1 then
+                t = table.create(n)
+                for i = 1, n do t[i] = obj(i) end
+            elseif kind == 2 then
+                t = {}
+                for i = 1, n do t["k" .. i] = obj(i) end
+            else
+                t = {}
+                for i = 1, n do t[i] = obj(i) end
+                for i = 1, math.random(1, 600) do t[i + 0.5] = obj(i) end
+            end
+            return t
+        end
+        for i = 1, 6 do pool[i] = big(math.random(1, 3)) end
+        for step = 1, ITER do
+            local i = math.random(1, #pool)
+            local t = pool[i]
+            local op = math.random(1, 22)
+            if table.isfrozen(t) then
+                if op < 4 then pool[i] = table.clone(t) end
+            elseif op == 1 then pool[i] = big(math.random(1, 3))
+            elseif op == 2 then t[math.random(1, 4000)] = obj(step)
+            elseif op == 3 then t[math.random(1, 4000)] = nil
+            elseif op == 4 then t["k" .. math.random(1, 4000)] = obj(step)
+            elseif op == 5 then t["k" .. math.random(1, 4000)] = nil
+            elseif op == 6 then if #t > 0 then table.insert(t, math.random(1, #t), obj(step)) else table.insert(t, obj(step)) end
+            elseif op == 7 then if #t > 1 then table.remove(t, math.random(1, #t)) end
+            elseif op == 8 then local n = #t if n > 4 then table.move(t, math.random(1, n // 2), n, math.random(1, n)) end
+            elseif op == 9 then local o = pool[math.random(1, #pool)] local n = #o if n > 4 and not table.isfrozen(o) then table.move(o, 1, n, math.random(1, 2000), t) end
+            elseif op == 10 then local n = #t if n > 1 then pcall(table.sort, t, function(a, b) local junk = { a, b } return (type(a) == "table" and a.tag or 0) < (type(b) == "table" and b.tag or 0) end) end
+            elseif op == 11 then table.clear(t)
+            elseif op == 12 then pool[i] = table.clone(t)
+            elseif op == 13 then table.freeze(t)
+            elseif op == 14 then for k = 1, math.random(1, 300) do t[k + 0.25] = obj(k) end
+            elseif op == 15 then for k = 1, math.random(1, 300) do t[k + 0.25] = nil end
+            elseif op == 16 then local n = #t for k = n, math.max(1, n - math.random(1, 2000)), -1 do t[k] = nil end
+            elseif op == 17 then for k = 1, math.random(1, 2000) do t[#t + 1] = obj(k) end
+            elseif op == 18 then local c = coroutine.wrap(function() for k = 1, 50 do t[math.random(1, 3000)] = obj(k) coroutine.yield() end end) for k = 1, 50 do c() end
+            elseif op == 19 then pool[i] = table.create(math.random(520, 4000), obj(step))
+            elseif op == 20 then for k, v in t do if math.random(1, 3) == 1 then t[k] = nil end end
+            elseif op == 21 then local u = table.pack(table.unpack(t, 1, math.min(#t, 3000))) pool[i] = u
+            else for k = 1, 50 do local junk = {} end
+            end
+            for j = 1, #pool do
+                for k, v in pool[j] do
+                    if type(v) == "table" and v.tag == nil then error("entry lost its contents") end
+                end
+            end
+        end
+    )");
+    }
+
+    lua_callbacks(L)->interrupt = nullptr;
+    INFO(gFuzzChecks);
+    CHECK(gFuzzSliced > 0);
+    CHECK(gFuzzViolation == nullptr);
+    if (gFuzzViolation)
+        MESSAGE(gFuzzViolation);
+}
+
+namespace
+{
+
+struct UnsoundTableReport
+{
+    std::string text;
+};
+
+int throwUnsoundTableReport(const char* expression, const char*, int, const char*)
+{
+    throw UnsoundTableReport{expression};
+}
+
+// the state the collector met in every sighting: a small record table (two keys, no array part) whose `sizearray' reads 4194304
+// while its array pointer is null, which marking read at array[4194303] (fault address 0x3fffffc)
+LuaTable* makeUnsoundRecord(lua_State* L)
+{
+    lua_createtable(L, 0, 2);
+    lua_pushnumber(L, 1);
+    lua_setfield(L, -2, "a");
+    lua_pushnumber(L, 2);
+    lua_setfield(L, -2, "b");
+    lua_setglobal(L, "record");
+    lua_getglobal(L, "record");
+    LuaTable* t = hvalue(L->top - 1);
+    lua_pop(L, 1);
+    REQUIRE(t->array == NULL);
+    REQUIRE(t->lsizenode == 1);
+    return t;
+}
+
+} // namespace
+
+TEST_CASE_FIXTURE(SlicesFixture, "issue_27043_an_incremental_step_reports_a_table_whose_sizes_do_not_match_its_storage")
+{
+    LuaTable* t = makeUnsoundRecord(L);
+    lua_gc(L, LUA_GCCOLLECT, 0);
+
+    Luau::AssertHandler previous = Luau::assertHandler();
+    Luau::assertHandler() = throwUnsoundTableReport;
+    t->sizearray = 4194304;
+
+    std::string report;
+    try
+    {
+        for (int i = 0; i < 1000000; ++i)
+            lua_gc(L, LUA_GCSTEP, 1);
+    }
+    catch (const UnsoundTableReport& e)
+    {
+        report = e.text;
+    }
+
+    t->sizearray = 0;
+    Luau::assertHandler() = previous;
+    lua_gc(L, LUA_GCCOLLECT, 0);
+
+    INFO(report);
+    CHECK(report.find("sizes do not match its storage") != std::string::npos);
+    CHECK(report.find("sizearray 4194304") != std::string::npos);
+    CHECK(report.find("lsizenode 1") != std::string::npos);
+    char address[32];
+    snprintf(address, sizeof(address), "table %p", (void*)t);
+    CHECK(report.find(address) != std::string::npos);
+    run("assert(record.a == 1 and record.b == 2)");
+}
+
+TEST_CASE_FIXTURE(SlicesFixture, "issue_34483_a_full_collection_reports_a_table_whose_sizes_do_not_match_its_storage")
+{
+    LuaTable* t = makeUnsoundRecord(L);
+
+    Luau::AssertHandler previous = Luau::assertHandler();
+    Luau::assertHandler() = throwUnsoundTableReport;
+    t->sizearray = 4194304;
+
+    std::string report;
+    try
+    {
+        lua_gc(L, LUA_GCCOLLECT, 0);
+    }
+    catch (const UnsoundTableReport& e)
+    {
+        report = e.text;
+    }
+
+    t->sizearray = 0;
+    Luau::assertHandler() = previous;
+    lua_gc(L, LUA_GCCOLLECT, 0);
+
+    INFO(report);
+    CHECK(report.find("sizes do not match its storage") != std::string::npos);
+    CHECK(report.find("sizearray 4194304") != std::string::npos);
+    char array[32];
+    snprintf(array, sizeof(array), "array %p,", (void*)nullptr);
+    CHECK(report.find(array) != std::string::npos);
+    run("assert(record.a == 1 and record.b == 2)");
 }
 
 TEST_SUITE_END();
