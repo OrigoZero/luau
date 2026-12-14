@@ -439,7 +439,9 @@ LUAU_NOINLINE static void reportunsoundtable(global_State* g, LuaTable* h)
     for (size_t i = 0; i < 16 + sizeof(LuaTable) && n > 0 && size_t(n) < sizeof(report) - 4; ++i)
         n += snprintf(report + n, sizeof(report) - size_t(n), "%s%02x", i % 8 == 0 ? " " : "", bytes[i]);
 
-    Luau::assertCallHandler(report, __FILE__, __LINE__, "propagatemark");
+    // the installed handler is called itself: `assertCallHandler' is what a live LUAU_ASSERT calls, so a release build names it nowhere
+    if (Luau::AssertHandler handler = Luau::assertHandler())
+        handler(report, __FILE__, __LINE__, "propagatemark");
     LUAU_DEBUGBREAK();
 }
 
