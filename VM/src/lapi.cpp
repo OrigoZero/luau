@@ -1561,6 +1561,22 @@ void lua_setthreaddata(lua_State* L, void* data)
     L->userdata = data;
 }
 
+void lua_verifyheap(lua_State* L)
+{
+    luaC_validate(L);
+}
+
+void lua_setheapverify(lua_State* L, int period)
+{
+    L->global->heapverify = period > 0 ? period : 0;
+    L->global->heapverifysteps = 0;
+}
+
+int lua_getheapverify(lua_State* L)
+{
+    return L->global->heapverify;
+}
+
 /*
 ** Garbage-collection function
 */

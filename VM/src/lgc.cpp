@@ -473,18 +473,19 @@ static bool istablesound(LuaTable* h)
     return true;
 }
 
-// marking the slots of a table whose sizes do not match its storage reads memory the table does not own; this reports the table by its
-// address, its fields, the collector's state and its raw bytes (from 16 before its header to its end) through the assertion handler the
-// host installed, then ends the process
-LUAU_NOINLINE static void reportunsoundtable(global_State* g, LuaTable* h)
+// marking the slots of a table whose sizes do not match its storage, or slots past the ones it holds, reads memory the table does not own;
+// this reports the table by its address, its fields, the slot its traversal starts from, the collector's state and its raw bytes (from 16
+// before its header to its end) through the assertion handler the host installed, then ends the process
+LUAU_NOINLINE static void reportunsoundtable(global_State* g, LuaTable* h, int from)
 {
     static char report[1024];
 
     int n = snprintf(report, sizeof(report),
         "the collector reached a table whose sizes do not match its storage: table %p, memcat %d, readonly %d, lsizenode %d, sizearray %d, "
-        "lastfree %d, metatable %p, array %p, node %p, gclist %p; collector state %d, %s; bytes from header-16:",
+        "lastfree %d, metatable %p, array %p, node %p, gclist %p; collector state %d, %s from slot %d of %d; bytes from header-16:",
         (void*)h, int(h->memcat), int(h->readonly), int(h->lsizenode), h->sizearray, h->lastfree, (void*)h->metatable, (void*)h->array,
-        (void*)h->node, (void*)h->gclist, int(g->gcstate), g->gcpartial == h ? "traversed in slices" : "taken from the gray list");
+        (void*)h->node, (void*)h->gclist, int(g->gcstate), g->gcpartial == h ? "traversed in slices" : "taken from the gray list", from,
+        istablesound(h) ? tableslots(h) : -1);
 
     const unsigned char* bytes = reinterpret_cast<const unsigned char*>(h) - 16;
     for (size_t i = 0; i < 16 + sizeof(LuaTable) && n > 0 && size_t(n) < sizeof(report) - 4; ++i)
@@ -533,8 +534,8 @@ static size_t propagatepartial(global_State* g)
 {
     LuaTable* h = g->gcpartial;
     int from = g->gcpartialpos;
-    if (LUAU_UNLIKELY(!istablesound(h)))
-        reportunsoundtable(g, h);
+    if (LUAU_UNLIKELY(!istablesound(h) || from > tableslots(h)))
+        reportunsoundtable(g, h, from);
     LUAU_ASSERT(isblack(obj2gco(h)));
     LUAU_ASSERT(from > 0 && from <= tableslots(h));
 
@@ -723,7 +724,7 @@ static size_t propagatemark(global_State* g)
         g->gray = h->gclist;
 
         if (LUAU_UNLIKELY(!istablesound(h)))
-            reportunsoundtable(g, h);
+            reportunsoundtable(g, h, -1);
 
         // a large strong table is traversed in slices, except by the atomic phase, which has to finish marking
         if (g->gcstate != GCSatomic && tableslots(h) > GC_TABLESLICE && !istableweak(g, h))
@@ -1522,6 +1523,14 @@ size_t luaC_step(lua_State* L, bool assist)
 
     GC_INTERRUPT(0);
 
+    // a step that verifies the heap does so before and after its work
+    bool verify = LUAU_UNLIKELY(g->heapverify) && ++g->heapverifysteps >= g->heapverify;
+    if (verify)
+    {
+        g->heapverifysteps = 0;
+        luaC_validate(L);
+    }
+
     // at the start of the new cycle
     if (g->gcstate == GCSpause)
         g->gcstats.starttimestamp = lua_clock();
@@ -1578,6 +1587,9 @@ size_t luaC_step(lua_State* L, bool assist)
             g->GCthreshold -= debt;
     }
 
+    if (verify)
+        luaC_validate(L);
+
     GC_INTERRUPT(lastgcstate);
 
     return actualstepsize;
@@ -1586,6 +1598,9 @@ size_t luaC_step(lua_State* L, bool assist)
 void luaC_fullgc(lua_State* L)
 {
     global_State* g = L->global;
+
+    if (LUAU_UNLIKELY(g->heapverify))
+        luaC_validate(L);
 
 #ifdef LUAI_GCMETRICS
     if (g->gcstate == GCSpause)
@@ -1632,6 +1647,9 @@ void luaC_fullgc(lua_State* L)
     }
     // reclaim as much buffer memory as possible (shrinkbuffers() called during sweep is incremental)
     shrinkbuffersfull(L);
+
+    if (LUAU_UNLIKELY(g->heapverify))
+        luaC_validate(L);
 
     size_t heapgoalsizebytes = (g->totalbytes / 100) * g->gcgoal;
 

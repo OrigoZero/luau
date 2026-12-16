@@ -17,14 +17,94 @@
 
 LUAU_FASTFLAG(LuauFrozenMetaButterfly)
 
+// The heap verification (luaC_validate) checks every object the collector holds against the invariants the collector relies on, in
+// every build: a reference reaches a live object of the type it names, a black object refers to no white one while the collector marks,
+// a table's sizes match its storage, and the table traversed in slices holds the slots its traversal continues from. The first check
+// that fails is reported through the installed assertion handler, naming the object being checked and the object it refers to, and
+// the process ends there.
+struct VerifyContext
+{
+    global_State* g;
+    GCObject* object;     // the object whose fields are being checked
+    const void* referent; // the object the field being checked refers to
+};
+
+static thread_local VerifyContext verifycontext;
+
+static const char* verifytypename(uint8_t tt)
+{
+    switch (tt)
+    {
+    case LUA_TNIL:
+        return "a freed block";
+    case LUA_TSTRING:
+        return "string";
+    case LUA_TTABLE:
+        return "table";
+    case LUA_TFUNCTION:
+        return "function";
+    case LUA_TUSERDATA:
+        return "userdata";
+    case LUA_TTHREAD:
+        return "thread";
+    case LUA_TBUFFER:
+        return "buffer";
+    case LUA_TPROTO:
+        return "proto";
+    case LUA_TUPVAL:
+        return "upvalue";
+    default:
+        return "object";
+    }
+}
+
+LUAU_NOINLINE static void verifyfailed(const char* expr, int line)
+{
+    static char report[1024];
+
+    const VerifyContext& ctx = verifycontext;
+    int n = snprintf(report, sizeof(report), "heap verification failed: %s (lgcdebug.cpp:%d), collector state %d", expr, line,
+        ctx.g ? int(ctx.g->gcstate) : -1);
+
+    if (GCObject* o = ctx.object; o && n > 0 && size_t(n) < sizeof(report))
+    {
+        n += snprintf(report + n, sizeof(report) - size_t(n), "; checking %s %p (marked 0x%02x, memcat %d)", verifytypename(o->gch.tt),
+            (void*)o, int(o->gch.marked), int(o->gch.memcat));
+
+        if (o->gch.tt == LUA_TTABLE && n > 0 && size_t(n) < sizeof(report))
+        {
+            LuaTable* h = gco2h(o);
+            n += snprintf(report + n, sizeof(report) - size_t(n),
+                " with readonly %d, lsizenode %d, sizearray %d, lastfree %d, metatable %p, array %p, node %p%s", int(h->readonly),
+                int(h->lsizenode), h->sizearray, h->lastfree, (void*)h->metatable, (void*)h->array, (void*)h->node,
+                ctx.g && ctx.g->gcpartial == h ? ", traversed in slices" : "");
+        }
+    }
+
+    if (const GCObject* r = static_cast<const GCObject*>(ctx.referent); r && n > 0 && size_t(n) < sizeof(report))
+        n += snprintf(report + n, sizeof(report) - size_t(n), "; it refers to %s %p (marked 0x%02x)", verifytypename(r->gch.tt),
+            (const void*)r, int(r->gch.marked));
+
+    // the installed handler is called itself: `assertCallHandler' is what a live LUAU_ASSERT calls, so a release build names it nowhere
+    if (Luau::AssertHandler handler = Luau::assertHandler())
+        handler(report, __FILE__, line, "luaC_validate");
+    LUAU_DEBUGBREAK();
+}
+
+#define VERIFY(expr) ((void)(!!(expr) || (verifyfailed(#expr, __LINE__), 0)))
+
+#define verifyliveness(g, obj) \
+    VERIFY(!iscollectable(obj) || ((verifycontext.referent = gcvalue(obj)), (ttype(obj) == gcvalue(obj)->gch.tt) && !isdead(g, gcvalue(obj))))
+
 static void validateobjref(global_State* g, GCObject* f, GCObject* t)
 {
-    LUAU_ASSERT(!isdead(g, t));
+    verifycontext.referent = t;
+    VERIFY(!isdead(g, t));
 
     if (keepinvariant(g))
     {
         // basic incremental invariant: black can't point to white
-        LUAU_ASSERT(!(isblack(f) && iswhite(t)));
+        VERIFY(!(isblack(f) && iswhite(t)));
     }
 }
 
@@ -32,7 +112,8 @@ static void validateref(global_State* g, GCObject* f, TValue* v)
 {
     if (iscollectable(v))
     {
-        LUAU_ASSERT(ttype(v) == gcvalue(v)->gch.tt);
+        verifycontext.referent = gcvalue(v);
+        VERIFY(ttype(v) == gcvalue(v)->gch.tt);
         validateobjref(g, f, gcvalue(v));
     }
 }
@@ -42,16 +123,23 @@ static void validateuntraversedref(global_State* g, TValue* v)
 {
     if (iscollectable(v))
     {
-        LUAU_ASSERT(ttype(v) == gcvalue(v)->gch.tt);
-        LUAU_ASSERT(!isdead(g, gcvalue(v)));
+        verifycontext.referent = gcvalue(v);
+        VERIFY(ttype(v) == gcvalue(v)->gch.tt);
+        VERIFY(!isdead(g, gcvalue(v)));
     }
 }
 
 static void validatetable(global_State* g, LuaTable* h)
 {
+    verifycontext.referent = NULL;
+
+    // the sizes match the storage: an array part whenever `sizearray' is not zero, a node array whenever `lsizenode' is not zero
+    VERIFY(h->sizearray >= 0 && (h->sizearray == 0 || h->array != NULL));
+    VERIFY(h->node != NULL && h->lsizenode <= 30 && (h->node != &luaH_dummynode || h->lsizenode == 0));
+
     int sizenode = 1 << h->lsizenode;
 
-    LUAU_ASSERT(h->lastfree <= sizenode);
+    VERIFY(h->lastfree <= sizenode);
 
     if (h->metatable)
         validateobjref(g, obj2gco(h), obj2gco(h->metatable));
@@ -59,6 +147,9 @@ static void validatetable(global_State* g, LuaTable* h)
     // the table propagation traverses in slices has its slots below `gcpartialpos' still to traverse (array part above the hash part)
     int hsize = h->node == &luaH_dummynode ? 0 : sizenode;
     int untraversed = g->gcpartial == h ? g->gcpartialpos : 0;
+
+    // the traversal in slices continues from a slot the table holds
+    VERIFY(g->gcpartial != h || (untraversed > 0 && untraversed <= h->sizearray + hsize && isblack(obj2gco(h))));
 
     for (int i = 0; i < h->sizearray; ++i)
     {
@@ -72,8 +163,8 @@ static void validatetable(global_State* g, LuaTable* h)
     {
         LuaNode* n = &h->node[i];
 
-        LUAU_ASSERT(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
-        LUAU_ASSERT(i + gnext(n) >= 0 && i + gnext(n) < sizenode);
+        VERIFY(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
+        VERIFY(i + gnext(n) >= 0 && i + gnext(n) < sizenode);
 
         if (!ttisnil(gval(n)))
         {
@@ -106,7 +197,7 @@ static void validateclosure(global_State* g, Closure* cl)
     }
     else
     {
-        LUAU_ASSERT(cl->nupvalues == cl->l.p->nups);
+        VERIFY(cl->nupvalues == cl->l.p->nups);
 
         validateobjref(g, obj2gco(cl), obj2gco(cl->l.p));
 
@@ -121,14 +212,14 @@ static void validatestack(global_State* g, lua_State* l)
 
     for (CallInfo* ci = l->base_ci; ci <= l->ci; ++ci)
     {
-        LUAU_ASSERT(l->stack <= ci->base);
-        LUAU_ASSERT(ci->func <= ci->base && ci->base <= ci->top);
-        LUAU_ASSERT(ci->top <= l->stack_last);
+        VERIFY(l->stack <= ci->base);
+        VERIFY(ci->func <= ci->base && ci->base <= ci->top);
+        VERIFY(ci->top <= l->stack_last);
     }
 
     // note: stack refs can violate gc invariant so we only check for liveness
     for (StkId o = l->stack; o < l->top; ++o)
-        checkliveness(g, o);
+        verifyliveness(g, o);
 
     if (l->namecall)
         validateobjref(g, obj2gco(l), obj2gco(l->namecall));
@@ -138,10 +229,10 @@ static void validatestack(global_State* g, lua_State* l)
 
     for (UpVal* uv = l->openupval; uv; uv = uv->u.open.threadnext)
     {
-        LUAU_ASSERT(uv->tt == LUA_TUPVAL);
-        LUAU_ASSERT(upisopen(uv));
-        LUAU_ASSERT(uv->u.open.next->u.open.prev == uv && uv->u.open.prev->u.open.next == uv);
-        LUAU_ASSERT(!isblack(obj2gco(uv))); // open upvalues are never black
+        VERIFY(uv->tt == LUA_TUPVAL);
+        VERIFY(upisopen(uv));
+        VERIFY(uv->u.open.next->u.open.prev == uv && uv->u.open.prev->u.open.next == uv);
+        VERIFY(!isblack(obj2gco(uv))); // open upvalues are never black
     }
 }
 
@@ -198,10 +289,13 @@ static void validateobject(global_State* g, LuauObject* inst)
 
 static void validateobj(global_State* g, GCObject* o)
 {
+    verifycontext.object = o;
+    verifycontext.referent = NULL;
+
     // dead objects can only occur during sweep
     if (isdead(g, o))
     {
-        LUAU_ASSERT(g->gcstate == GCSsweep);
+        VERIFY(g->gcstate == GCSsweep);
         return;
     }
 
@@ -250,7 +344,7 @@ static void validateobj(global_State* g, GCObject* o)
         break;
 
     default:
-        LUAU_ASSERT(!"unexpected object type");
+        VERIFY(!"unexpected object type");
     }
 }
 
@@ -261,7 +355,9 @@ static void validategraylist(global_State* g, GCObject* o)
 
     while (o)
     {
-        LUAU_ASSERT(isgray(o));
+        verifycontext.object = o;
+        verifycontext.referent = NULL;
+        VERIFY(isgray(o));
 
         switch (o->gch.tt)
         {
@@ -284,7 +380,7 @@ static void validategraylist(global_State* g, GCObject* o)
             o = gco2p(o)->gclist;
             break;
         default:
-            LUAU_ASSERT(!"unknown object in gray list");
+            VERIFY(!"unknown object in gray list");
             return;
         }
     }
@@ -303,29 +399,34 @@ void luaC_validate(lua_State* L)
 {
     global_State* g = L->global;
 
-    LUAU_ASSERT(!isdead(g, obj2gco(g->mainthread)));
-    checkliveness(g, &g->registry);
+    verifycontext = {g, NULL, NULL};
+
+    // the table traversed in slices is black and on no list, and only while the collector marks
+    VERIFY(!g->gcpartial || ((g->gcstate == GCSpropagate || g->gcstate == GCSpropagateagain) && isblack(obj2gco(g->gcpartial))));
+
+    VERIFY(!isdead(g, obj2gco(g->mainthread)));
+    verifyliveness(g, &g->registry);
 
     for (int i = 0; i < LUA_T_COUNT; ++i)
     {
         if (g->mt[i])
-            LUAU_ASSERT(!isdead(g, obj2gco(g->mt[i])));
+            VERIFY(!isdead(g, obj2gco(g->mt[i])));
     }
 
     for (int i = 0; i < LUA_UTAG_LIMIT; i++)
     {
         if (g->udatamt[i])
-            LUAU_ASSERT(!isdead(g, obj2gco(g->udatamt[i])));
+            VERIFY(!isdead(g, obj2gco(g->udatamt[i])));
     }
 
     for (int i = 0; i < UTAG_INTERNAL_LIMIT; i++)
     {
-        checkliveness(g, &g->udatadirect[i].indextm);
-        checkliveness(g, &g->udatadirect[i].newindextm);
-        checkliveness(g, &g->udatadirect[i].namecalltm);
+        verifyliveness(g, &g->udatadirect[i].indextm);
+        verifyliveness(g, &g->udatadirect[i].newindextm);
+        verifyliveness(g, &g->udatadirect[i].namecalltm);
 
         if (g->udatadirectfields[i])
-            LUAU_ASSERT(!isdead(g, obj2gco(g->udatadirectfields[i])));
+            VERIFY(!isdead(g, obj2gco(g->udatadirectfields[i])));
     }
 
     validategraylist(g, g->weak);
@@ -338,10 +439,10 @@ void luaC_validate(lua_State* L)
 
     for (UpVal* uv = g->uvhead.u.open.next; uv != &g->uvhead; uv = uv->u.open.next)
     {
-        LUAU_ASSERT(uv->tt == LUA_TUPVAL);
-        LUAU_ASSERT(upisopen(uv));
-        LUAU_ASSERT(uv->u.open.next->u.open.prev == uv && uv->u.open.prev->u.open.next == uv);
-        LUAU_ASSERT(!isblack(obj2gco(uv))); // open upvalues are never black
+        VERIFY(uv->tt == LUA_TUPVAL);
+        VERIFY(upisopen(uv));
+        VERIFY(uv->u.open.next->u.open.prev == uv && uv->u.open.prev->u.open.next == uv);
+        VERIFY(!isblack(obj2gco(uv))); // open upvalues are never black
     }
 }
 
