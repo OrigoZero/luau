@@ -152,7 +152,13 @@ LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauGcHeapShrinkFix, false)
 #define white2gray(x) reset2bits((x)->gch.marked, WHITE0BIT, WHITE1BIT)
 #define black2gray(x) resetbit((x)->gch.marked, BLACKBIT)
 
-#define stringmark(s) (reset2bits((s)->marked, WHITE0BIT, WHITE1BIT), l_setbit((s)->marked, BLACKBIT))
+#define stringmark(g, s) \
+    { \
+        if (LUAU_UNLIKELY((g)->markobservation != NULL) && iswhite(obj2gco(s))) \
+            observereach(g, obj2gco(s)); \
+        reset2bits((s)->marked, WHITE0BIT, WHITE1BIT); \
+        l_setbit((s)->marked, BLACKBIT); \
+    }
 
 #define markvalue(g, o) \
     { \
@@ -251,9 +257,54 @@ static void removeentry(LuaNode* n)
         setttype(gkey(n), LUA_TDEADKEY); // dead key; remove it
 }
 
+// report to the mark's observer that the mark reached `o', with the bytes it takes
+static void observereach(global_State* g, GCObject* o)
+{
+    g->cb.onmark(g->mainthread, g->markobservation, LUA_MARK_REACH, o, luaC_objectsize(o), NULL);
+}
+
+// report to the mark's observer an event of the mark with no object
+static void observemark(global_State* g, int event, size_t size)
+{
+    if (LUAU_UNLIKELY(g->markobservation != NULL))
+        g->cb.onmark(g->mainthread, g->markobservation, event, NULL, size, NULL);
+}
+
+// report to the mark's observer that a write into `o', which the mark has traversed, is about to mark what it stored
+static void observebarrier(global_State* g, GCObject* o)
+{
+    if (LUAU_UNLIKELY(g->markobservation != NULL))
+        g->cb.onmark(g->mainthread, g->markobservation, LUA_MARK_BARRIER, o, 0, g->gray);
+}
+
+// the object under `o' on the gray list `o' heads
+static GCObject* graybelow(GCObject* o)
+{
+    switch (o->gch.tt)
+    {
+    case LUA_TTABLE:
+        return gco2h(o)->gclist;
+    case LUA_TFUNCTION:
+        return gco2cl(o)->gclist;
+    case LUA_TTHREAD:
+        return gco2th(o)->gclist;
+    case LUA_TPROTO:
+        return gco2p(o)->gclist;
+    case LUA_TCLASS:
+        return gco2class(o)->gclist;
+    case LUA_TOBJECT:
+        return gco2object(o)->gclist;
+    default:
+        LUAU_ASSERT(!"only tables, functions, threads, prototypes, classes and objects are gray");
+        return NULL;
+    }
+}
+
 static void reallymarkobject(global_State* g, GCObject* o)
 {
     LUAU_ASSERT(iswhite(o) && !isdead(g, o));
+    if (LUAU_UNLIKELY(g->markobservation != NULL))
+        observereach(g, o);
     white2gray(o);
     switch (o->gch.tt)
     {
@@ -505,15 +556,15 @@ static void traverseproto(global_State* g, Proto* f)
 {
     int i;
     if (f->source)
-        stringmark(f->source);
+        stringmark(g, f->source);
     if (f->debugname)
-        stringmark(f->debugname);
+        stringmark(g, f->debugname);
     for (i = 0; i < f->sizek; i++) // mark literals
         markvalue(g, &f->k[i]);
     for (i = 0; i < f->sizeupvalues; i++)
     { // mark upvalue names
         if (f->upvalues[i])
-            stringmark(f->upvalues[i]);
+            stringmark(g, f->upvalues[i]);
     }
     for (i = 0; i < f->sizep; i++)
     { // mark nested protos
@@ -523,7 +574,7 @@ static void traverseproto(global_State* g, Proto* f)
     for (i = 0; i < f->sizelocvars; i++)
     { // mark local-variable names
         if (f->locvars[i].varname)
-            stringmark(f->locvars[i].varname);
+            stringmark(g, f->locvars[i].varname);
     }
     if (f->optimized)
         markobject(g, f->optimized);
@@ -538,7 +589,7 @@ static void traverseclosure(global_State* g, Closure* cl)
     if (cl->isC)
     {
         if (TString* str = cl->c.debugname)
-            stringmark(str);
+            stringmark(g, str);
 
         int i;
         for (i = 0; i < cl->nupvalues; i++) // mark its upvalues
@@ -559,7 +610,7 @@ static void traversestack(global_State* g, lua_State* l)
     markobject(g, l->gt);
 
     if (l->namecall)
-        stringmark(l->namecall);
+        stringmark(g, l->namecall);
 
     if (FFlag::LuauCoroutineFinally && l->finalizers)
         markobject(g, l->finalizers);
@@ -653,11 +704,17 @@ static void shrinkstackprotected(lua_State* L)
 static size_t propagatemark(global_State* g)
 {
     if (g->gcpartial)
+    {
+        if (LUAU_UNLIKELY(g->markobservation != NULL))
+            g->cb.onmark(g->mainthread, g->markobservation, LUA_MARK_SLICE, obj2gco(g->gcpartial), 0, g->gray);
         return propagatepartial(g);
+    }
 
     GCObject* o = g->gray;
     LUAU_ASSERT(isgray(o));
     gray2black(o);
+    if (LUAU_UNLIKELY(g->markobservation != NULL))
+        g->cb.onmark(g->mainthread, g->markobservation, LUA_MARK_TRAVERSE, o, 0, graybelow(o));
     switch (o->gch.tt)
     {
     case LUA_TTABLE:
@@ -784,18 +841,18 @@ static size_t propagateall(global_State* g)
 ** tables. Strings behave as `values', so are never removed too. for
 ** other objects: if really collected, cannot keep them.
 */
-static int isobjcleared(GCObject* o)
+static int isobjcleared(global_State* g, GCObject* o)
 {
     if (o->gch.tt == LUA_TSTRING)
     {
-        stringmark(&o->ts); // strings are `values', so are never weak
+        stringmark(g, &o->ts); // strings are `values', so are never weak
         return 0;
     }
 
     return iswhite(o);
 }
 
-#define iscleared(o) (iscollectable(o) && isobjcleared(gcvalue(o)))
+#define iscleared(g, o) (iscollectable(o) && isobjcleared(g, gcvalue(o)))
 
 static void tableresizeprotected(lua_State* L, LuaTable* t, int nhsize)
 {
@@ -849,7 +906,7 @@ static size_t cleartable(lua_State* L, GCObject* l)
         while (i--)
         {
             TValue* o = &h->array[i];
-            if (iscleared(o))   // value was collected?
+            if (iscleared(L->global, o)) // value was collected?
                 setnilvalue(o); // remove value
         }
         i = sizenode(h);
@@ -862,7 +919,7 @@ static size_t cleartable(lua_State* L, GCObject* l)
             if (!ttisnil(gval(n)))
             {
                 // can we clear key or value?
-                if (iscleared(gkey(n)) || iscleared(gval(n)))
+                if (iscleared(L->global, gkey(n)) || iscleared(L->global, gval(n)))
                 {
                     setnilvalue(gval(n)); // remove value ...
                     removeentry(n);       // remove entry from table
@@ -1051,6 +1108,8 @@ static void markroot(lua_State* L)
     g->grayagain = NULL;
     g->weak = NULL;
     g->gcpartial = NULL;
+    if (g->cb.onmark)
+        g->markobservation = g->cb.onmark(L, g->markobservation, LUA_MARK_BEGIN, NULL, 0, NULL);
     markobject(g, g->mainthread);
     // make global table be traversed before main stack
     markobject(g, g->mainthread->gt);
@@ -1141,6 +1200,7 @@ static size_t atomic(lua_State* L)
 #endif
 
     // remark occasional upvalues of (maybe) dead threads
+    observemark(g, LUA_MARK_LIST, LUA_MARKLIST_FINISH);
     work += remarkupvals(g);
     // traverse objects caught by write barrier and by 'remarkupvals'
     work += propagateall(g);
@@ -1152,6 +1212,7 @@ static size_t atomic(lua_State* L)
     // remark weak tables
     g->gray = g->weak;
     g->weak = NULL;
+    observemark(g, LUA_MARK_LIST, LUA_MARKLIST_WEAK);
     LUAU_ASSERT(!iswhite(obj2gco(g->mainthread)));
 
     markobject(g, L); // mark running thread
@@ -1175,6 +1236,7 @@ static size_t atomic(lua_State* L)
     // remark gray again
     g->gray = g->grayagain;
     g->grayagain = NULL;
+    observemark(g, LUA_MARK_LIST, LUA_MARKLIST_AGAIN);
     work += propagateall(g);
 
 #ifdef LUAI_GCMETRICS
@@ -1184,10 +1246,12 @@ static size_t atomic(lua_State* L)
     // fixed-point algorithm for embedder references
     if (FFlag::LuauGcTraceUdata && g->embeddergc)
     {
+        observemark(g, LUA_MARK_LIST, LUA_MARKLIST_EMBEDDER);
         g->embeddergc(g->mainthread, embeddermarkref);
         while (g->gray)
         {
             work += propagateall(g);
+            observemark(g, LUA_MARK_LIST, LUA_MARKLIST_EMBEDDER);
             g->embeddergc(g->mainthread, embeddermarkref);
         }
     }
@@ -1197,7 +1261,8 @@ static size_t atomic(lua_State* L)
         g->gcmetrics.currcycle.atomictimeembedder += recordGcDeltaTime(currts);
 #endif
 
-    // remove collected objects from weak tables
+    // remove collected objects from weak tables; a string they hold is kept, and marked as it is
+    observemark(g, LUA_MARK_LIST, LUA_MARKLIST_WEAK);
     work += cleartable(L, g->weak);
     g->weak = NULL;
 
@@ -1207,6 +1272,13 @@ static size_t atomic(lua_State* L)
 
     // close orphaned live upvalues of dead threads and clear dead upvalues
     work += clearupvals(L);
+
+    // every object the mark did not reach is garbage from here
+    if (g->markobservation)
+    {
+        g->cb.onmark(L, g->markobservation, LUA_MARK_END, NULL, 0, NULL);
+        g->markobservation = NULL;
+    }
 
 #ifdef LUAI_GCMETRICS
     g->gcmetrics.currcycle.atomictimeupval += recordGcDeltaTime(currts);
@@ -1296,6 +1368,7 @@ static size_t gcstep(lua_State* L, size_t limit)
             // perform one iteration over 'gray again' list
             g->gray = g->grayagain;
             g->grayagain = NULL;
+            observemark(g, LUA_MARK_LIST, LUA_MARKLIST_AGAIN);
 
             g->gcstate = GCSpropagateagain;
         }
@@ -1594,9 +1667,12 @@ void luaC_barrierf(lua_State* L, GCObject* o, GCObject* v)
     LUAU_ASSERT(g->gcstate != GCSpause);
     // must keep invariant?
     if (keepinvariant(g))
+    {
+        observebarrier(g, o);
         reallymarkobject(g, v); // restore invariant
-    else                        // don't mind
-        makewhite(g, o);        // mark as white just to avoid other barriers
+    }
+    else                 // don't mind
+        makewhite(g, o); // mark as white just to avoid other barriers
 }
 
 void luaC_barriertable(lua_State* L, LuaTable* t, GCObject* v)
@@ -1608,6 +1684,7 @@ void luaC_barriertable(lua_State* L, LuaTable* t, GCObject* v)
     if (g->gcstate == GCSpropagateagain)
     {
         LUAU_ASSERT(isblack(o) && iswhite(v) && !isdead(g, v) && !isdead(g, o));
+        observebarrier(g, o);
         reallymarkobject(g, v);
         return;
     }

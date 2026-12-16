@@ -241,6 +241,10 @@ typedef struct global_State
 
     lua_Callbacks cb;
 
+    // what cb.onmark answered as the current cycle's mark began: carried by every report of that mark, null while no
+    // mark is observed
+    void* markobservation;
+
     // The bytecode safepoints of the interpreter and of native code call cb.interrupt at one safepoint
     // in every `interruptstride`: `interruptcountdown` is the safepoints left before the next call, and
     // `interruptload` the count it started from, which that call stands for.
