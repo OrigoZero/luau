@@ -347,6 +347,15 @@ enum lua_GCOp
 
 LUA_API int lua_gc(lua_State* L, int what, int data);
 
+// heap verification: checks every object the collector holds against the invariants the collector relies on (a reference reaches a live
+// object of the type it names, a black object refers to no white one while the collector marks, a table's sizes match its storage) and
+// reports the first violation through the installed assertion handler, which ends the process
+LUA_API void lua_verifyheap(lua_State* L);
+// with a period above 0 the collector verifies the heap before and after each full collection and every `period'th step it takes; 0 turns
+// the verification off
+LUA_API void lua_setheapverify(lua_State* L, int period);
+LUA_API int lua_getheapverify(lua_State* L);
+
 typedef const char* (*lua_CategoryName)(lua_State* L, uint8_t memcat);
 
 // write a Luau memory dump to a FILE in JSON format

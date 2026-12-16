@@ -204,6 +204,9 @@ typedef struct global_State
     struct LuaTable* gcpartial; // table whose traversal propagation continues in slices before the gray list (black, on no list)
     int gcpartialpos;           // slots of `gcpartial' still to traverse; slots at and past it are traversed
 
+    int heapverify;      // nonzero: the collector verifies the heap (luaC_validate) at every full collection and every `heapverify'th step
+    int heapverifysteps; // steps taken since the last one that verified the heap
+
     size_t GCthreshold;                       // when totalbytes >= GCthreshold, run GC step
     size_t totalbytes;                        // number of bytes currently allocated
 
