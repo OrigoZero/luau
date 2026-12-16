@@ -647,6 +647,44 @@ LUA_API void lua_getcounters(lua_State* L, int funcindex, void* context, lua_Cou
 
 // }======================================================================
 
+/* What a collection's mark reports to `onmark' (lua_Callbacks).
+ *
+ * As each cycle's mark begins, `onmark' is called with LUA_MARK_BEGIN; what it returns is the cycle's observation,
+ * which every later call of that mark carries, and null leaves the mark unobserved. An observed mark then reports:
+ *  - LUA_MARK_REACH: the mark reached `object', which it had not reached before in this cycle; `size' is the bytes the
+ *    object takes, as the VM's heap dump and heap enumeration count them.
+ *  - LUA_MARK_TRAVERSE: the mark takes `object' from its gray list to traverse what it refers to; `below' is the gray
+ *    list under it. The gray list is a stack, so every object this traversal reaches and puts on the list is
+ *    traversed, with what it reaches in turn, before the mark takes `below'.
+ *  - LUA_MARK_SLICE: the mark goes on traversing `object', a large table it traverses a slice of its slots at a time;
+ *    `below' is the gray list as the slice begins, and what the slice puts on it is traversed before the mark takes
+ *    `below'. The first slice is part of the table's LUA_MARK_TRAVERSE.
+ *  - LUA_MARK_LIST: the mark starts on another gray list; `size' states which (lua_MarkList).
+ *  - LUA_MARK_BARRIER: a write into `object', which the mark had traversed, stored an object the mark had not reached;
+ *    the next LUA_MARK_REACH is that object, and `below' is the gray list as the write found it.
+ *  - LUA_MARK_END: the mark is finished: every object it did not reach is garbage, which the sweep that follows frees.
+ * A mark the VM abandons (a full collection started in the middle of one) reports no LUA_MARK_END: the next
+ * LUA_MARK_BEGIN carries its observation. */
+enum lua_MarkEvent
+{
+    LUA_MARK_BEGIN,
+    LUA_MARK_REACH,
+    LUA_MARK_TRAVERSE,
+    LUA_MARK_LIST,
+    LUA_MARK_BARRIER,
+    LUA_MARK_END,
+    LUA_MARK_SLICE,
+};
+
+// The gray lists a mark starts on after its first, as LUA_MARK_LIST states them
+enum lua_MarkList
+{
+    LUA_MARKLIST_AGAIN,    // objects written into after the mark traversed them, and the threads that ran since
+    LUA_MARKLIST_FINISH,   // what the mark's finishing step marks: open upvalues, the running thread, the basic metatables
+    LUA_MARKLIST_WEAK,     // weak tables, traversed again, and the strings they hold as their dead entries are cleared
+    LUA_MARKLIST_EMBEDDER, // the objects the embedder's references reach (lua_setembeddergc)
+};
+
 /* Callbacks that can be used to reconfigure behavior of the VM dynamically.
  * These are shared between all coroutines.
  *
@@ -678,6 +716,9 @@ struct lua_Callbacks
 
     // gets called before a heap object (or array) is freed
     void (*onfree)(lua_State* L, void* block);
+
+    // gets called as the collector marks (see lua_MarkEvent)
+    void* (*onmark)(lua_State* L, void* observation, int event, void* object, size_t size, void* below);
 };
 typedef struct lua_Callbacks lua_Callbacks;
 

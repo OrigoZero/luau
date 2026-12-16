@@ -801,6 +801,56 @@ static void* enumtopointer(GCObject* gco)
     return gco->gch.tt == LUA_TUSERDATA ? (void*)gco2u(gco)->data : (void*)gco;
 }
 
+// the bytes `o' takes, as the heap dump and the heap enumeration count them
+size_t luaC_objectsize(GCObject* o)
+{
+    switch (o->gch.tt)
+    {
+    case LUA_TSTRING:
+        return sizestring(gco2ts(o)->len);
+    case LUA_TTABLE:
+    {
+        LuaTable* h = gco2h(o);
+        size_t size = sizeof(LuaTable) + sizeforeigntail(h) + (h->node == &luaH_dummynode ? 0 : sizenode(h) * sizeof(LuaNode)) +
+                      h->sizearray * sizeof(TValue);
+        if (FFlag::LuauFrozenMetaButterfly && hasmetacache(h))
+            size += TM_N * sizeof(TValue);
+        return size;
+    }
+    case LUA_TFUNCTION:
+    {
+        Closure* cl = gco2cl(o);
+        return cl->isC ? sizeCclosure(cl->nupvalues) : sizeLclosure(cl->nupvalues);
+    }
+    case LUA_TUSERDATA:
+        return sizeudata(gco2u(o)->len);
+    case LUA_TTHREAD:
+    {
+        lua_State* th = gco2th(o);
+        return sizeof(lua_State) + sizeof(TValue) * th->stacksize + sizeof(CallInfo) * th->size_ci;
+    }
+    case LUA_TVECTOR:
+        return sizeof(LuauVector);
+    case LUA_TBUFFER:
+        return sizebuffer(gco2buf(o)->len);
+    case LUA_TCLASS:
+        return sizeof(LuauClass);
+    case LUA_TOBJECT:
+        return sizeof(LuauObject);
+    case LUA_TPROTO:
+    {
+        Proto* p = gco2p(o);
+        return sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek + p->sizelineinfo +
+               sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues;
+    }
+    case LUA_TUPVAL:
+        return sizeof(UpVal);
+    default:
+        LUAU_ASSERT(!"Unknown object tag");
+        return 0;
+    }
+}
+
 static void enumnode(EnumContext* ctx, GCObject* gco, size_t size, const char* objname)
 {
     ctx->node(ctx->context, enumtopointer(gco), gco->gch.tt, gco->gch.memcat, size, objname);
