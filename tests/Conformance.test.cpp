@@ -1776,6 +1776,14 @@ TEST_CASE("Errors")
     runConformance("errors.luau");
 }
 
+TEST_CASE("ErrorsNameTheirOperand")
+{
+    lua_CompileOptions copts = defaultOptions();
+    copts.debugLevel = 2;
+
+    runConformance("errors_operand.luau", nullptr, nullptr, nullptr, &copts);
+}
+
 TEST_CASE("Events")
 {
     runConformance("events.luau");
