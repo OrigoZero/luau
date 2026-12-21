@@ -695,8 +695,12 @@ l_noret luaG_ordererror(lua_State* L, const TValue* p1, const TValue* p2, TMS op
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
     const char* opname = (op == TM_LT) ? "<" : (op == TM_LE) ? "<=" : "==";
+    // a number compares with a number and a string with a string, so the operand that is not a number is named first
+    const TValue* first = faultingoperand(p1, p2, false);
     char name[128];
-    describeoperand(L, faultingoperand(p1, p2, true), NULL, name, sizeof(name));
+    describeoperand(L, first, NULL, name, sizeof(name));
+    if (!name[0])
+        describeoperand(L, first == p1 ? p2 : p1, NULL, name, sizeof(name));
 
     luaG_runerror(L, "attempt to compare %s %s %s%s", t1, opname, t2, name);
 }
