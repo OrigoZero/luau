@@ -53,6 +53,23 @@ check(ecall(function(a, b) return a < b end, {}, "s"), "attempt to compare table
 check(ecall(function(x) return #x end, nil), "attempt to get length of a nil value (local 'x')")
 check(ecall(function(x) for _ in x do end end, nil), "attempt to iterate over a nil value (local 'x')")
 
+-- of the two operands of a binary operation, the one the operation cannot take is named
+local v3 = vector.create(1, 2, 3)
+check(ecall(function(p, o) return p + o end, v3, nil), "attempt to perform arithmetic (add) on vector and nil (local 'o')")
+check(ecall(function(p, o) return p * o.speed end, v3, {}), "attempt to perform arithmetic (mul) on vector and nil (field 'o.speed')")
+check(ecall(function(s, o) return s + o.n end, "5", {}), "attempt to perform arithmetic (add) on string and nil (field 'o.n')")
+check(ecall(function(s, o) return o.n .. s end, "5", {}), "attempt to concatenate nil with string (field 'o.n')")
+check(ecall(function(x, y) return x < y end, "x", nil), "attempt to compare string < nil (local 'y')")
+check(ecall(function(a, b) return a.name < b.name end, { name = "x" }, {}), "attempt to compare string < nil (field 'b.name')")
+check(ecall(function(a, b) return a.name <= b.name end, {}, { name = "x" }), "attempt to compare nil <= string (field 'a.name')")
+
+-- operands each of a type the operation takes, together or alone, name neither
+check(ecall(function(p) return p + 1 end, v3), "attempt to perform arithmetic (add) on vector and number")
+check(ecall(function(c, limit) return (if c then 1 else nil) < limit end, false, 5), "attempt to compare nil < number")
+
+-- a generic for calls what __iter returned, which no expression of the source holds
+check(ecall(function(o) for _ in o do end end, setmetatable({}, { __iter = function() return nil end })), "attempt to call a nil value")
+
 -- a value with no name the source spelled keeps the message as it was
 check(ecall(function() return ({}).a.b end), "attempt to index nil with 'b' (field 'a')")
 check(ecall(function() ({}):foo() end), "attempt to call missing method 'foo' of table")

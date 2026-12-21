@@ -370,7 +370,8 @@ static int findsetreg(const Proto* p, int lastpc, int reg)
 
         if (!Luau::isFastCall(op))
         {
-            int target = Luau::getJumpTarget(insn, uint32_t(pc));
+            // a breakpoint replaces only the opcode byte, so the jump is read with its compiled opcode
+            int target = Luau::getJumpTarget((insn & ~Instruction(0xff)) | Instruction(op), uint32_t(pc));
             if (target >= 0 && target <= lastpc && target > jmptarget)
                 jmptarget = target;
         }
@@ -520,8 +521,9 @@ static bool namereg(const Proto* p, int pc, int reg, RegName* out, int depth)
     }
 }
 
-// The register an error's operand o is, when it is an operand of the instruction the frame is executing, else -1
-static int operandreg(CallInfo* ci, int pc, const TValue* o)
+// The register an error's operand o is, when it is an operand of the instruction the frame is executing, else -1.
+// called is true when the error is a call of o.
+static int operandreg(CallInfo* ci, int pc, const TValue* o, bool called)
 {
     if (o < ci->base || o >= ci->top)
         return -1;
@@ -582,11 +584,14 @@ static int operandreg(CallInfo* ci, int pc, const TValue* o)
     case LOP_JUMPIFNOTLT:
         return pc + 1 < p->sizecode && (reg == a || reg == int(p->code[pc + 1])) ? reg : -1;
 
-    case LOP_CALL:
-    case LOP_CALLFB:
     case LOP_FORGPREP:
     case LOP_FORGPREP_INEXT:
     case LOP_FORGPREP_NEXT:
+        // register A holds the value the loop iterates, and the value of its __iter when the prepare calls that
+        return reg == a && !called ? a : -1;
+
+    case LOP_CALL:
+    case LOP_CALLFB:
     case LOP_FORGLOOP:
         return reg == a ? a : -1;
 
@@ -596,8 +601,8 @@ static int operandreg(CallInfo* ci, int pc, const TValue* o)
 }
 
 // Writes " (<kind> '<expression>')" naming what the running Luau function read o from, or an empty string when that is not known.
-// key is the key an index operation looked up in o, when the error is an index error.
-static void describeoperand(lua_State* L, const TValue* o, const TValue* key, char* buf, size_t size)
+// key is the key an index operation looked up in o, when the error is an index error; called is true when the error is a call of o.
+static void describeoperand(lua_State* L, const TValue* o, const TValue* key, bool called, char* buf, size_t size)
 {
     buf[0] = '\0';
 
@@ -631,7 +636,7 @@ static void describeoperand(lua_State* L, const TValue* o, const TValue* key, ch
     }
     else
     {
-        int reg = operandreg(ci, pc, o);
+        int reg = operandreg(ci, pc, o, called);
         if (reg < 0 || !namereg(p, pc, reg, &name, 0))
             return;
     }
@@ -642,19 +647,29 @@ static void describeoperand(lua_State* L, const TValue* o, const TValue* key, ch
         snprintf(buf, size, " (%s '%s')", name.kind, name.expr);
 }
 
-// The operand of a binary operation the operation could not take
-static const TValue* faultingoperand(const TValue* p1, const TValue* p2, bool strings)
+// An operand arithmetic takes: a number, a vector, or a string that reads as a number
+static bool arithoperand(const TValue* o)
 {
-    if (ttisnumber(p1) || (strings && ttisstring(p1)))
-        return p2;
-    return p1;
+    TValue n;
+    return ttisnumber(o) || ttisvector(o) || (ttisstring(o) && luaV_tonumber(o, &n));
+}
+
+// Writes the name of an operand of a binary operation that the operation cannot take (takes1 and takes2 say which it can), the first
+// such operand before the second, or an empty string when it takes each operand alone
+static void describebinary(lua_State* L, const TValue* p1, bool takes1, const TValue* p2, bool takes2, char* buf, size_t size)
+{
+    buf[0] = '\0';
+    if (!takes1)
+        describeoperand(L, p1, NULL, false, buf, size);
+    if (!buf[0] && !takes2)
+        describeoperand(L, p2, NULL, false, buf, size);
 }
 
 l_noret luaG_typeerrorL(lua_State* L, const TValue* o, const char* op)
 {
     const char* t = luaT_objtypename(L, o);
     char name[128];
-    describeoperand(L, o, NULL, name, sizeof(name));
+    describeoperand(L, o, NULL, strcmp(op, "call") == 0, name, sizeof(name));
 
     luaG_runerror(L, "attempt to %s a %s value%s", op, t, name);
 }
@@ -671,7 +686,7 @@ l_noret luaG_concaterror(lua_State* L, StkId p1, StkId p2)
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
     char name[128];
-    describeoperand(L, faultingoperand(p1, p2, true), NULL, name, sizeof(name));
+    describebinary(L, p1, ttisstring(p1) || ttisnumber(p1), p2, ttisstring(p2) || ttisnumber(p2), name, sizeof(name));
 
     luaG_runerror(L, "attempt to concatenate %s with %s%s", t1, t2, name);
 }
@@ -682,7 +697,7 @@ l_noret luaG_aritherror(lua_State* L, const TValue* p1, const TValue* p2, TMS op
     const char* t2 = luaT_objtypename(L, p2);
     const char* opname = luaT_eventname[op] + 2; // skip __ from metamethod name
     char name[128];
-    describeoperand(L, faultingoperand(p1, p2, false), NULL, name, sizeof(name));
+    describebinary(L, p1, arithoperand(p1), p2, arithoperand(p2), name, sizeof(name));
 
     if (t1 == t2)
         luaG_runerror(L, "attempt to perform arithmetic (%s) on %s%s", opname, t1, name);
@@ -695,12 +710,13 @@ l_noret luaG_ordererror(lua_State* L, const TValue* p1, const TValue* p2, TMS op
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
     const char* opname = (op == TM_LT) ? "<" : (op == TM_LE) ? "<=" : "==";
-    // a number compares with a number and a string with a string, so the operand that is not a number is named first
-    const TValue* first = faultingoperand(p1, p2, false);
+    // an order comparison takes a number with a number and a string with a string: an operand of another type is the one named,
+    // and of a number and a string, the string
+    bool mixed = (ttisnumber(p1) || ttisstring(p1)) && (ttisnumber(p2) || ttisstring(p2));
+    bool takes1 = mixed ? ttisnumber(p1) : ttisnumber(p1) || ttisstring(p1);
+    bool takes2 = mixed ? ttisnumber(p2) : ttisnumber(p2) || ttisstring(p2);
     char name[128];
-    describeoperand(L, first, NULL, name, sizeof(name));
-    if (!name[0])
-        describeoperand(L, first == p1 ? p2 : p1, NULL, name, sizeof(name));
+    describebinary(L, p1, takes1, p2, takes2, name, sizeof(name));
 
     luaG_runerror(L, "attempt to compare %s %s %s%s", t1, opname, t2, name);
 }
@@ -711,7 +727,7 @@ l_noret luaG_indexerror(lua_State* L, const TValue* p1, const TValue* p2)
     const char* t2 = luaT_objtypename(L, p2);
     const TString* key = ttisstring(p2) ? tsvalue(p2) : 0;
     char name[128];
-    describeoperand(L, p1, p2, name, sizeof(name));
+    describeoperand(L, p1, p2, false, name, sizeof(name));
 
     if (key && key->len <= 64) // limit length to make sure we don't generate very long error messages for very long keys
         luaG_runerror(L, "attempt to index %s with '%s'%s", t1, getstr(key), name);
@@ -731,7 +747,7 @@ l_noret luaG_methoderror(lua_State* L, const TValue* p1, const TString* p2)
 {
     const char* t1 = luaT_objtypename(L, p1);
     char name[128];
-    describeoperand(L, p1, NULL, name, sizeof(name));
+    describeoperand(L, p1, NULL, false, name, sizeof(name));
 
     luaG_runerror(L, "attempt to call missing method '%s' of %s%s", getstr(p2), t1, name);
 }
