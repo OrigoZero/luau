@@ -1784,6 +1784,40 @@ TEST_CASE("ErrorsNameTheirOperand")
     runConformance("errors_operand.luau", nullptr, nullptr, nullptr, &copts);
 }
 
+TEST_CASE("ErrorsNameTheirOperandWithBreakpoints")
+{
+    // debug level 1 keeps line info and no local names, so a local's value is named from the instruction that wrote it
+    lua_CompileOptions copts = defaultOptions();
+    copts.debugLevel = 1;
+
+    runConformance(
+        "errors_operand_breakpoint.luau",
+        [](lua_State* L)
+        {
+            lua_pushcclosurek(
+                L,
+                [](lua_State* L) -> int
+                {
+                    int line = luaL_checkinteger(L, 1);
+
+                    lua_Debug ar = {};
+                    lua_getinfo(L, lua_stackdepth(L) - 1, "f", &ar);
+
+                    lua_breakpoint(L, -1, line, true);
+                    return 0;
+                },
+                "breakpoint",
+                0,
+                nullptr
+            );
+            lua_setglobal(L, "breakpoint");
+        },
+        nullptr,
+        nullptr,
+        &copts
+    );
+}
+
 TEST_CASE("Events")
 {
     runConformance("events.luau");
