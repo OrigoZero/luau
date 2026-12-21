@@ -262,11 +262,401 @@ static const char* getfuncname(Closure* cl)
     return nullptr;
 }
 
+// The opcode of the instruction at pc, as compiled: a breakpoint replaces the opcode in code[] and keeps the original in debuginsn
+static LuauOpcode originalop(const Proto* p, int pc)
+{
+    return LuauOpcode(p->debuginsn ? p->debuginsn[pc] : LUAU_INSN_OP(p->code[pc]));
+}
+
+// The index of the instruction the frame is executing: savedpc stands past the instruction, or past its AUX word
+static int executingpc(CallInfo* ci)
+{
+    const Proto* p = ci->p;
+    if (!ci->savedpc || ci->savedpc <= p->code || ci->savedpc > p->code + p->sizecode)
+        return -1;
+
+    int last = int(ci->savedpc - p->code) - 1;
+
+    for (int pc = 0; pc < p->sizecode;)
+    {
+        int next = pc + Luau::getOpLength(originalop(p, pc));
+        if (last < next)
+            return pc;
+        pc = next;
+    }
+
+    return -1;
+}
+
+// The instruction that last wrote reg on every path that reaches lastpc, or -1 when no single instruction did
+static int findsetreg(const Proto* p, int lastpc, int reg)
+{
+    int setreg = -1;
+    int jmptarget = 0; // code before this index runs only on some of the paths that reach lastpc
+
+    for (int pc = 0; pc < lastpc;)
+    {
+        Instruction insn = p->code[pc];
+        LuauOpcode op = originalop(p, pc);
+        int a = LUAU_INSN_A(insn);
+        bool change;
+
+        switch (op)
+        {
+        case LOP_NOP:
+        case LOP_BREAK:
+        case LOP_SETGLOBAL:
+        case LOP_SETUPVAL:
+        case LOP_CLOSEUPVALS:
+        case LOP_SETTABLE:
+        case LOP_SETTABLEKS:
+        case LOP_SETTABLEN:
+        case LOP_SETUDATAKS:
+        case LOP_RETURN:
+        case LOP_JUMP:
+        case LOP_JUMPBACK:
+        case LOP_JUMPIF:
+        case LOP_JUMPIFNOT:
+        case LOP_JUMPIFEQ:
+        case LOP_JUMPIFLE:
+        case LOP_JUMPIFLT:
+        case LOP_JUMPIFNOTEQ:
+        case LOP_JUMPIFNOTLE:
+        case LOP_JUMPIFNOTLT:
+        case LOP_JUMPXEQKNIL:
+        case LOP_JUMPXEQKB:
+        case LOP_JUMPXEQKN:
+        case LOP_JUMPXEQKS:
+        case LOP_JUMPX:
+        case LOP_SETLIST:
+        case LOP_PREPVARARGS:
+        case LOP_COVERAGE:
+        case LOP_CAPTURE:
+        case LOP_CMPPROTO:
+        case LOP_NEWCLASSMEMBER:
+        case LOP_NATIVECALL:
+        case LOP_FASTCALL:
+        case LOP_FASTCALL1:
+        case LOP_FASTCALL2:
+        case LOP_FASTCALL2K:
+        case LOP_FASTCALL3:
+        case LOP_FASTPCALL:
+            // a fast call that succeeds writes what the CALL it skips writes
+            change = false;
+            break;
+
+        case LOP_NAMECALL:
+        case LOP_NAMECALLUDATA:
+            change = reg == a || reg == a + 1;
+            break;
+
+        case LOP_CALL:
+        case LOP_CALLFB:
+        case LOP_GETVARARGS:
+        case LOP_FORNPREP:
+        case LOP_FORNLOOP:
+        case LOP_FORGPREP:
+        case LOP_FORGLOOP:
+        case LOP_FORGPREP_INEXT:
+        case LOP_FORGPREP_NEXT:
+        case LOP_FINCONSTRUCT:
+            change = reg >= a;
+            break;
+
+        default:
+            change = reg == a;
+            break;
+        }
+
+        if (!Luau::isFastCall(op))
+        {
+            int target = Luau::getJumpTarget(insn, uint32_t(pc));
+            if (target >= 0 && target <= lastpc && target > jmptarget)
+                jmptarget = target;
+        }
+
+        if (change)
+            setreg = pc < jmptarget ? -1 : pc;
+
+        pc += Luau::getOpLength(op);
+    }
+
+    return setreg;
+}
+
+// What a register holds, as the source spelled it
+struct RegName
+{
+    const char* kind; // "local", "upvalue", "global", "field", "method", "call"
+    char expr[96];
+};
+
+static const TString* conststring(const Proto* p, int k)
+{
+    return unsigned(k) < unsigned(p->sizek) && ttisstring(&p->k[k]) ? tsvalue(&p->k[k]) : NULL;
+}
+
+static bool setname(RegName* out, const char* kind, const char* fmt, const char* s1, const char* s2 = "")
+{
+    out->kind = kind;
+    snprintf(out->expr, sizeof(out->expr), fmt, s1, s2);
+    return true;
+}
+
+// Names the first `parts` names of the import path aux encodes: a global, or a field path that starts at one
+static bool nameimport(const Proto* p, uint32_t aux, int parts, RegName* out)
+{
+    int count = int(aux >> 30);
+    if (parts < 1 || parts > count)
+        return false;
+
+    const TString* names[3] = {
+        conststring(p, int(aux >> 20) & 1023),
+        conststring(p, int(aux >> 10) & 1023),
+        conststring(p, int(aux) & 1023),
+    };
+    for (int i = 0; i < parts; ++i)
+        if (!names[i])
+            return false;
+
+    out->kind = parts == 1 ? "global" : "field";
+    snprintf(out->expr, sizeof(out->expr), "%s%s%s%s%s", getstr(names[0]), parts > 1 ? "." : "", parts > 1 ? getstr(names[1]) : "",
+        parts > 2 ? "." : "", parts > 2 ? getstr(names[2]) : "");
+    return true;
+}
+
+static bool namereg(const Proto* p, int pc, int reg, RegName* out, int depth)
+{
+    if (depth > 8)
+        return false;
+
+    if (const LocVar* var = luaF_findlocal(p, reg, pc))
+        return setname(out, "local", "%s", getstr(var->varname));
+
+    int setpc = findsetreg(p, pc, reg);
+    if (setpc < 0)
+        return false;
+
+    Instruction insn = p->code[setpc];
+    LuauOpcode op = originalop(p, setpc);
+    uint32_t aux = setpc + 1 < p->sizecode ? p->code[setpc + 1] : 0;
+    RegName base;
+
+    switch (op)
+    {
+    case LOP_MOVE:
+        return namereg(p, setpc, LUAU_INSN_B(insn), out, depth + 1);
+
+    case LOP_GETUPVAL:
+    {
+        int up = LUAU_INSN_B(insn);
+        if (p->upvalues && up < p->sizeupvalues && p->upvalues[up])
+            return setname(out, "upvalue", "%s", getstr(p->upvalues[up]));
+        return false;
+    }
+
+    case LOP_GETGLOBAL:
+        if (const TString* name = conststring(p, int(aux)))
+            return setname(out, "global", "%s", getstr(name));
+        return false;
+
+    case LOP_GETIMPORT:
+        return nameimport(p, aux, int(aux >> 30), out);
+
+    case LOP_GETTABLEKS:
+    case LOP_GETUDATAKS:
+    {
+        const TString* key = conststring(p, op == LOP_GETUDATAKS ? int(LUAU_INSN_AUX_KV16(aux)) : int(aux));
+        if (!key)
+            return false;
+        if (namereg(p, setpc, LUAU_INSN_B(insn), &base, depth + 1))
+            return setname(out, "field", "%s.%s", base.expr, getstr(key));
+        return setname(out, "field", "%s", getstr(key));
+    }
+
+    case LOP_GETTABLEN:
+    {
+        if (!namereg(p, setpc, LUAU_INSN_B(insn), &base, depth + 1))
+            return false;
+        char index[8];
+        snprintf(index, sizeof(index), "%d", LUAU_INSN_C(insn) + 1);
+        return setname(out, "field", "%s[%s]", base.expr, index);
+    }
+
+    case LOP_GETTABLE:
+    {
+        if (!namereg(p, setpc, LUAU_INSN_B(insn), &base, depth + 1))
+            return false;
+        RegName key;
+        bool named = namereg(p, setpc, LUAU_INSN_C(insn), &key, depth + 1);
+        return setname(out, "field", "%s[%s]", base.expr, named ? key.expr : "?");
+    }
+
+    case LOP_NAMECALL:
+    case LOP_NAMECALLUDATA:
+    {
+        if (reg == LUAU_INSN_A(insn) + 1)
+            return namereg(p, setpc, LUAU_INSN_B(insn), out, depth + 1);
+
+        const TString* key = conststring(p, op == LOP_NAMECALLUDATA ? int(LUAU_INSN_AUX_KV16(aux)) : int(aux));
+        if (!key)
+            return false;
+        if (namereg(p, setpc, LUAU_INSN_B(insn), &base, depth + 1))
+            return setname(out, "method", "%s:%s", base.expr, getstr(key));
+        return setname(out, "method", "%s", getstr(key));
+    }
+
+    case LOP_CALL:
+    case LOP_CALLFB:
+    {
+        // the first result is the one an expression of the call goes on with
+        if (reg != LUAU_INSN_A(insn) || !namereg(p, setpc, reg, &base, depth + 1))
+            return false;
+        return setname(out, "call", "%s(...)", base.expr);
+    }
+
+    default:
+        return false;
+    }
+}
+
+// The register an error's operand o is, when it is an operand of the instruction the frame is executing, else -1
+static int operandreg(CallInfo* ci, int pc, const TValue* o)
+{
+    if (o < ci->base || o >= ci->top)
+        return -1;
+
+    const Proto* p = ci->p;
+    int reg = int(o - ci->base);
+    Instruction insn = p->code[pc];
+    LuauOpcode op = originalop(p, pc);
+    int a = LUAU_INSN_A(insn);
+    int b = LUAU_INSN_B(insn);
+    int c = LUAU_INSN_C(insn);
+
+    switch (op)
+    {
+    case LOP_GETTABLE:
+    case LOP_GETTABLEKS:
+    case LOP_GETTABLEN:
+    case LOP_GETUDATAKS:
+    case LOP_SETTABLE:
+    case LOP_SETTABLEKS:
+    case LOP_SETTABLEN:
+    case LOP_SETUDATAKS:
+    case LOP_MINUS:
+    case LOP_LENGTH:
+    case LOP_ADDK:
+    case LOP_SUBK:
+    case LOP_MULK:
+    case LOP_DIVK:
+    case LOP_MODK:
+    case LOP_POWK:
+    case LOP_IDIVK:
+        return reg == b ? b : -1;
+
+    case LOP_NAMECALL:
+    case LOP_NAMECALLUDATA:
+        // the object is copied to A+1 before the method lookup that fails
+        return reg == b || reg == a + 1 ? b : -1;
+
+    case LOP_SUBRK:
+    case LOP_DIVRK:
+        return reg == c ? c : -1;
+
+    case LOP_ADD:
+    case LOP_SUB:
+    case LOP_MUL:
+    case LOP_DIV:
+    case LOP_MOD:
+    case LOP_POW:
+    case LOP_IDIV:
+        return reg == b || reg == c ? reg : -1;
+
+    case LOP_CONCAT:
+        return reg >= b && reg <= c ? reg : -1;
+
+    case LOP_JUMPIFLE:
+    case LOP_JUMPIFLT:
+    case LOP_JUMPIFNOTLE:
+    case LOP_JUMPIFNOTLT:
+        return pc + 1 < p->sizecode && (reg == a || reg == int(p->code[pc + 1])) ? reg : -1;
+
+    case LOP_CALL:
+    case LOP_CALLFB:
+    case LOP_FORGPREP:
+    case LOP_FORGPREP_INEXT:
+    case LOP_FORGPREP_NEXT:
+    case LOP_FORGLOOP:
+        return reg == a ? a : -1;
+
+    default:
+        return -1;
+    }
+}
+
+// Writes " (<kind> '<expression>')" naming what the running Luau function read o from, or an empty string when that is not known.
+// key is the key an index operation looked up in o, when the error is an index error.
+static void describeoperand(lua_State* L, const TValue* o, const TValue* key, char* buf, size_t size)
+{
+    buf[0] = '\0';
+
+    CallInfo* ci = L->ci;
+    if (ci == L->base_ci || !isLua(ci))
+        return;
+
+    int pc = executingpc(ci);
+    if (pc < 0)
+        return;
+
+    const Proto* p = ci->p;
+    RegName name;
+
+    if (originalop(p, pc) == LOP_GETIMPORT)
+    {
+        // an import path resolved at run time looks each name up in the value the names before it read, held in register A
+        uint32_t aux = pc + 1 < p->sizecode ? p->code[pc + 1] : 0;
+        int count = int(aux >> 30);
+        if (o != ci->base + LUAU_INSN_A(p->code[pc]) || !key || !ttisstring(key))
+            return;
+
+        // the step is known when the key names one step of the path
+        int parts = 0, matches = 0;
+        for (int i = 1; i < count; ++i)
+            if (conststring(p, int(aux >> (20 - 10 * i)) & 1023) == tsvalue(key))
+                parts = i, matches++;
+
+        if (matches != 1 || !nameimport(p, aux, parts, &name))
+            return;
+    }
+    else
+    {
+        int reg = operandreg(ci, pc, o);
+        if (reg < 0 || !namereg(p, pc, reg, &name, 0))
+            return;
+    }
+
+    if (strcmp(name.kind, "call") == 0)
+        snprintf(buf, size, " (value returned by '%s')", name.expr);
+    else
+        snprintf(buf, size, " (%s '%s')", name.kind, name.expr);
+}
+
+// The operand of a binary operation the operation could not take
+static const TValue* faultingoperand(const TValue* p1, const TValue* p2, bool strings)
+{
+    if (ttisnumber(p1) || (strings && ttisstring(p1)))
+        return p2;
+    return p1;
+}
+
 l_noret luaG_typeerrorL(lua_State* L, const TValue* o, const char* op)
 {
     const char* t = luaT_objtypename(L, o);
+    char name[128];
+    describeoperand(L, o, NULL, name, sizeof(name));
 
-    luaG_runerror(L, "attempt to %s a %s value", op, t);
+    luaG_runerror(L, "attempt to %s a %s value%s", op, t, name);
 }
 
 l_noret luaG_forerrorL(lua_State* L, const TValue* o, const char* what)
@@ -280,8 +670,10 @@ l_noret luaG_concaterror(lua_State* L, StkId p1, StkId p2)
 {
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
+    char name[128];
+    describeoperand(L, faultingoperand(p1, p2, true), NULL, name, sizeof(name));
 
-    luaG_runerror(L, "attempt to concatenate %s with %s", t1, t2);
+    luaG_runerror(L, "attempt to concatenate %s with %s%s", t1, t2, name);
 }
 
 l_noret luaG_aritherror(lua_State* L, const TValue* p1, const TValue* p2, TMS op)
@@ -289,11 +681,13 @@ l_noret luaG_aritherror(lua_State* L, const TValue* p1, const TValue* p2, TMS op
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
     const char* opname = luaT_eventname[op] + 2; // skip __ from metamethod name
+    char name[128];
+    describeoperand(L, faultingoperand(p1, p2, false), NULL, name, sizeof(name));
 
     if (t1 == t2)
-        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s", opname, t1);
+        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s%s", opname, t1, name);
     else
-        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s and %s", opname, t1, t2);
+        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s and %s%s", opname, t1, t2, name);
 }
 
 l_noret luaG_ordererror(lua_State* L, const TValue* p1, const TValue* p2, TMS op)
@@ -301,8 +695,10 @@ l_noret luaG_ordererror(lua_State* L, const TValue* p1, const TValue* p2, TMS op
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
     const char* opname = (op == TM_LT) ? "<" : (op == TM_LE) ? "<=" : "==";
+    char name[128];
+    describeoperand(L, faultingoperand(p1, p2, true), NULL, name, sizeof(name));
 
-    luaG_runerror(L, "attempt to compare %s %s %s", t1, opname, t2);
+    luaG_runerror(L, "attempt to compare %s %s %s%s", t1, opname, t2, name);
 }
 
 l_noret luaG_indexerror(lua_State* L, const TValue* p1, const TValue* p2)
@@ -310,11 +706,13 @@ l_noret luaG_indexerror(lua_State* L, const TValue* p1, const TValue* p2)
     const char* t1 = luaT_objtypename(L, p1);
     const char* t2 = luaT_objtypename(L, p2);
     const TString* key = ttisstring(p2) ? tsvalue(p2) : 0;
+    char name[128];
+    describeoperand(L, p1, p2, name, sizeof(name));
 
     if (key && key->len <= 64) // limit length to make sure we don't generate very long error messages for very long keys
-        luaG_runerror(L, "attempt to index %s with '%s'", t1, getstr(key));
+        luaG_runerror(L, "attempt to index %s with '%s'%s", t1, getstr(key), name);
     else
-        luaG_runerror(L, "attempt to index %s with %s", t1, t2);
+        luaG_runerror(L, "attempt to index %s with %s%s", t1, t2, name);
 }
 
 l_noret luaG_missingmembererror(lua_State* L, const TValue* p1, const TValue* p2)
@@ -328,8 +726,10 @@ l_noret luaG_missingmembererror(lua_State* L, const TValue* p1, const TValue* p2
 l_noret luaG_methoderror(lua_State* L, const TValue* p1, const TString* p2)
 {
     const char* t1 = luaT_objtypename(L, p1);
+    char name[128];
+    describeoperand(L, p1, NULL, name, sizeof(name));
 
-    luaG_runerror(L, "attempt to call missing method '%s' of %s", getstr(p2), t1);
+    luaG_runerror(L, "attempt to call missing method '%s' of %s%s", getstr(p2), t1, name);
 }
 
 l_noret luaG_readonlyerror(lua_State* L)

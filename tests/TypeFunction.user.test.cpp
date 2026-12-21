@@ -1277,7 +1277,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_each_other_3")
 
     LUAU_REQUIRE_ERROR_COUNT(3, result);
     CHECK(toString(result.errors[0]) == R"(Unknown global 'fourth'; consider assigning to it first)");
-    CHECK(toString(result.errors[1]) == R"('third' type function errored at runtime: first:4: attempt to call a nil value)");
+    CHECK(toString(result.errors[1]) == R"('third' type function errored at runtime: first:4: attempt to call a nil value (global 'fourth'))");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_each_other_unordered")
@@ -1500,7 +1500,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_type_methods_on_types")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value)");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value (field 'types.is'))");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "no_types_functions_on_type")
@@ -1516,7 +1516,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_types_functions_on_type")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value)");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value (field 'singleton'))");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "no_metatable_writes")
@@ -1534,7 +1534,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_metatable_writes")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:4: attempt to index nil with 'is')");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:4: attempt to index nil with 'is' (field '__index'))");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "no_eq_field")
@@ -1550,7 +1550,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_eq_field")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value)");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value (field '__eq'))");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "tag_field")
