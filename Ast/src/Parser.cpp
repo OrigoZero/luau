@@ -35,6 +35,14 @@ LUAU_FASTFLAGVARIABLE(DebugLuauParseExactTables)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalIfLocalSyntax)
 LUAU_FLAGVERSION(LuauExperimentalIfLocalSyntax, 2)
 
+// What a host answers for the stack its parses run on (luau_setparsestackholds).
+static luau_ParseStackHolds parseStackHolds = nullptr;
+
+void luau_setparsestackholds(luau_ParseStackHolds holds)
+{
+    parseStackHolds = holds;
+}
+
 // Clip with DebugLuauReportReturnTypeVariadicWithTypeSuffix
 bool luau_telemetry_parsed_return_type_variadic_with_type_suffix = false;
 
@@ -5403,7 +5411,7 @@ void Parser::incrementRecursionCounter(const char* context)
 {
     recursionCounter++;
 
-    if (recursionCounter > unsigned(FInt::LuauRecursionLimit))
+    if (recursionCounter > unsigned(FInt::LuauRecursionLimit) || (parseStackHolds && !parseStackHolds(recursionCounter)))
     {
         ParseError::raise(lexer.current().location, "Exceeded allowed recursion depth; simplify your %s to make the code compile", context);
     }
