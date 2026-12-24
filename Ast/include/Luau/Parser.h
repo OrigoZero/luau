@@ -13,6 +13,18 @@
 #include <optional>
 #include <tuple>
 
+// Whether the native stack below the caller holds the rest of a parse that has
+// counted `depth` levels: the levels until the host says no, what the deepest
+// of them calls, and the compiler's walk of the tree afterwards, which goes a
+// level down for each level counted.
+typedef bool (*luau_ParseStackHolds)(unsigned int depth);
+
+// Ask `holds` at each level the parser descends, besides counting levels
+// against `LuauRecursionLimit`. A level it answers false for ends the parse
+// with the error the limit ends it with. A host sets it once, before its first
+// parse; parsers on every thread ask it. Null, the default, asks nothing.
+extern "C" void luau_setparsestackholds(luau_ParseStackHolds holds);
+
 namespace Luau
 {
 
